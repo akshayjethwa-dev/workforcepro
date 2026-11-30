@@ -520,7 +520,7 @@ export const consentService = {
       const summary = await consentService.getLocationDataSummary(worker, tenantId);
       return {
         actionExecuted: 'VIEW_LOCATION_DATA',
-        responseText: `📍 नमस्ते ${worker.name}! आपकी लोकेशन रिपोर्ट:\n• पिछले ७ दिनों में ${summary.breadcrumbs.length} बार उपस्थिति सत्यापित की गई (कोई raw coordinates साझा नहीं किए जाते)।\n• वैधानिक अवधारण: १८० दिन।\n• पूर्ण DPDP रिपोर्ट लिंक: https://wfpro.in/privacy/${worker.id}`
+        responseText: `📍 नमस्ते ${worker.name}! आपकी लोकेशन रिपोर्ट:\n• पिछले ७ दिनों में ${summary.breadcrumbs.length} बार उपस्थिति सत्यापित की गई (कोई raw coordinates साझा नहीं किए जाते)।\n• वैधानिक अवधारण: १८० दिन।\n• पूर्ण DPDP रिपोर्ट लिंक: https://workforcepro-saas.web.app/privacy/${worker.id}`
       };
     }
 

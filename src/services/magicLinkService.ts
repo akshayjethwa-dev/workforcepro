@@ -35,19 +35,19 @@ import { syncService } from './syncService';
 import { deviceAttestationService } from './deviceAttestationService';
 
 export const MAGIC_LINKS_COLLECTION = 'magicLinks';
-export const DEFAULT_MAGIC_LINK_BASE_URL = 'https://wfpro.in';
+export const DEFAULT_MAGIC_LINK_BASE_URL = 'https://workforcepro-saas.web.app';
 export const MAGIC_LINK_DOMAIN_PRESETS = [
   {
     id: 'apex',
-    url: 'https://wfpro.in',
-    label: 'wfpro.in (Main App on Apex)',
-    marketingNote: 'Map marketing site to www.wfpro.in',
+    url: 'https://workforcepro-saas.web.app',
+    label: 'workforcepro-saas.web.app (Main App on Apex)',
+    marketingNote: 'Map marketing site to www.workforcepro-saas.web.app',
   },
   {
     id: 'subdomain',
-    url: 'https://app.wfpro.in',
-    label: 'app.wfpro.in (Main App on Subdomain)',
-    marketingNote: 'Use when wfpro.in serves the marketing site',
+    url: 'https://app.workforcepro-saas.web.app',
+    label: 'app.workforcepro-saas.web.app (Main App on Subdomain)',
+    marketingNote: 'Use when workforcepro-saas.web.app serves the marketing site',
   },
   {
     id: 'firebase-default',
@@ -183,7 +183,7 @@ export async function checkCustomDomainRouting(
         status: 'MARKETING_CONFLICT',
         httpStatus: response.status,
         summary: 'Marketing site responded instead of the main WorkForce app.',
-        recommendation: 'Move the marketing site to www.wfpro.in and attach wfpro.in to the "workforcepro-saas" site, or switch magic links to https://app.wfpro.in.',
+        recommendation: 'Move the marketing site to www.workforcepro-saas.web.app and attach workforcepro-saas.web.app to the "workforcepro-saas" site, or switch magic links to https://app.workforcepro-saas.web.app.',
         checkedAt,
       };
     }
@@ -243,7 +243,7 @@ export async function checkCustomDomainRouting(
         testedUrl,
         status: 'UNREACHABLE',
         summary: 'Could not reach host. DNS may not be pointed to Firebase Hosting yet, or this environment blocks external requests.',
-        recommendation: 'In Firebase Console → Hosting → workforcepro-saas, connect wfpro.in (or app.wfpro.in) and deploy via "firebase deploy --only hosting:app".',
+        recommendation: 'In Firebase Console → Hosting → workforcepro-saas, connect workforcepro-saas.web.app (or app.workforcepro-saas.web.app) and deploy via "firebase deploy --only hosting:app".',
         checkedAt,
       };
     }

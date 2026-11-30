@@ -135,7 +135,7 @@ export const CustomDomainRoutingPanel: React.FC<CustomDomainRoutingPanelProps> =
               type="url"
               value={customInput}
               onChange={(e) => setCustomInput(e.target.value)}
-              placeholder="https://wfpro.in"
+              placeholder="https://workforcepro-saas.web.app/"
               className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-mono font-semibold text-slate-900 focus:ring-2 focus:ring-blue-600 focus:bg-white outline-none transition-colors"
             />
           </div>
@@ -245,7 +245,7 @@ export const CustomDomainRoutingPanel: React.FC<CustomDomainRoutingPanelProps> =
         <div>
           <h3 className="text-sm font-bold text-slate-900">Firebase Hosting &amp; Marketing Site Conflict Guard</h3>
           <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-            If <span className="font-mono text-slate-700">wfpro.in</span> points to the marketing hosting site (<span className="font-mono text-slate-700">workforcepro-marketing</span>), worker magic links on <span className="font-mono text-slate-700">/w/:token</span> will not open the React app. Use one of these two conflict-free domain mappings in Firebase Hosting:
+            If <span className="font-mono text-slate-700">workforcepro-saas.web.app</span> points to the marketing hosting site (<span className="font-mono text-slate-700">workforcepro-marketing</span>), worker magic links on <span className="font-mono text-slate-700">/w/:token</span> will not open the React app. Use one of these two conflict-free domain mappings in Firebase Hosting:
           </p>
         </div>
 
@@ -254,17 +254,17 @@ export const CustomDomainRoutingPanel: React.FC<CustomDomainRoutingPanelProps> =
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-900">Option A: Main App on Apex (Recommended)</span>
               <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                wfpro.in
+                workforcepro-saas.web.app
               </span>
             </div>
             <ul className="text-xs text-slate-600 space-y-1">
               <li className="flex items-center gap-1.5">
                 <ArrowRight size={12} className="text-blue-600 shrink-0" />
-                <span><strong className="font-mono text-slate-800">wfpro.in</strong> → Hosting site <span className="font-mono text-slate-800">workforcepro-saas</span> (target: <span className="font-mono">app</span>)</span>
+                <span><strong className="font-mono text-slate-800">workforcepro-saas.web.app</strong> → Hosting site <span className="font-mono text-slate-800">workforcepro-saas</span> (target: <span className="font-mono">app</span>)</span>
               </li>
               <li className="flex items-center gap-1.5">
                 <ArrowRight size={12} className="text-slate-400 shrink-0" />
-                <span><strong className="font-mono text-slate-800">www.wfpro.in</strong> → Hosting site <span className="font-mono text-slate-800">workforcepro-marketing</span> (target: <span className="font-mono">marketing</span>)</span>
+                <span><strong className="font-mono text-slate-800">www.workforcepro-saas.web.app</strong> → Hosting site <span className="font-mono text-slate-800">workforcepro-marketing</span> (target: <span className="font-mono">marketing</span>)</span>
               </li>
             </ul>
           </div>
@@ -273,17 +273,17 @@ export const CustomDomainRoutingPanel: React.FC<CustomDomainRoutingPanelProps> =
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-900">Option B: Main App on Subdomain</span>
               <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-blue-100 text-blue-800">
-                app.wfpro.in
+                app.workforcepro-saas.web.app
               </span>
             </div>
             <ul className="text-xs text-slate-600 space-y-1">
               <li className="flex items-center gap-1.5">
                 <ArrowRight size={12} className="text-blue-600 shrink-0" />
-                <span><strong className="font-mono text-slate-800">app.wfpro.in</strong> → Hosting site <span className="font-mono text-slate-800">workforcepro-saas</span> (target: <span className="font-mono">app</span>)</span>
+                <span><strong className="font-mono text-slate-800">workforcepro-saas.web.app</strong> → Hosting site <span className="font-mono text-slate-800">workforcepro-saas</span> (target: <span className="font-mono">app</span>)</span>
               </li>
               <li className="flex items-center gap-1.5">
                 <ArrowRight size={12} className="text-slate-400 shrink-0" />
-                <span><strong className="font-mono text-slate-800">wfpro.in</strong> → Hosting site <span className="font-mono text-slate-800">workforcepro-marketing</span> (with <span className="font-mono">/w/*</span> fallback redirect)</span>
+                <span><strong className="font-mono text-slate-800">workforcepro-saas.web.app</strong> → Hosting site <span className="font-mono text-slate-800">workforcepro-marketing</span> (with <span className="font-mono">/w/*</span> fallback redirect)</span>
               </li>
             </ul>
           </div>
