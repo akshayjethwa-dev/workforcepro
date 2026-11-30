@@ -53,6 +53,7 @@ interface Props {
     primaryColor: string;
     logoUrl?: string;
   };
+  embedded?: boolean;
   onExit?: () => void;
 }
 
@@ -60,6 +61,7 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
   tokenRecord,
   worker: initialWorker,
   tenantBranding = { appName: 'WorkForce Pro', primaryColor: '#2563eb' },
+  embedded = false,
   onExit
 }) => {
   const [worker, setWorker] = useState<Worker>(initialWorker);
@@ -136,6 +138,21 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
     isBoundaryBuffer?: boolean;
     siteName?: string;
   }>({ verified: false });
+
+  // Geofence enforcement state (Edge case: PUNCH enabled while outside geofence -> button visible but disabled with reason)
+  const [geofenceStatus, setGeofenceStatus] = useState<{
+    evaluated: boolean;
+    hasConfiguredGeofence: boolean;
+    isInside: boolean;
+    siteName?: string;
+    distanceMeters?: number;
+    radiusMeters?: number;
+    reason?: string;
+  }>({
+    evaluated: false,
+    hasConfiguredGeofence: false,
+    isInside: true
+  });
 
   const [mockLocationDetected, setMockLocationDetected] = useState<boolean>(false);
   const [gpsAccuracyLow, setGpsAccuracyLow] = useState<boolean>(false);
@@ -434,6 +451,104 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
     }
   };
 
+  // Evaluate worker coordinates against configured site geofences
+  const evaluateGeofenceBoundary = (
+    coords: { lat: number; lng: number },
+    siteList: Branch[] = branches,
+    settings: OrgSettings | null = orgSettings
+  ): {
+    hasConfiguredGeofence: boolean;
+    isInside: boolean;
+    siteName: string;
+    distanceMeters: number;
+    radiusMeters: number;
+    isBoundaryBuffer: boolean;
+    reason?: string;
+  } => {
+    const configuredSites: Array<{ lat: number; lng: number; radius: number; name: string }> = [];
+
+    (siteList || []).forEach((b) => {
+      if (b?.location && typeof b.location.lat === 'number' && typeof b.location.lng === 'number') {
+        configuredSites.push({
+          lat: b.location.lat,
+          lng: b.location.lng,
+          radius: b.location.radius || 100,
+          name: b.name || 'Worksite'
+        });
+      }
+    });
+
+    if (
+      settings?.baseLocation &&
+      typeof settings.baseLocation.lat === 'number' &&
+      typeof settings.baseLocation.lng === 'number'
+    ) {
+      configuredSites.push({
+        lat: settings.baseLocation.lat,
+        lng: settings.baseLocation.lng,
+        radius: settings.baseLocation.radius || 100,
+        name: settings.baseLocation.address || 'Primary Worksite'
+      });
+    }
+
+    const hasConfiguredGeofence = configuredSites.length > 0;
+    const sitesToCheck = hasConfiguredGeofence
+      ? configuredSites
+      : [{ lat: 28.5355, lng: 77.3910, radius: 100, name: 'Noida Plant #1' }];
+
+    let bestEval = geoUtils.checkGeofenceWithHysteresis(coords, sitesToCheck[0], recentDwellTimestamp);
+    for (let i = 1; i < sitesToCheck.length; i++) {
+      const candidate = geoUtils.checkGeofenceWithHysteresis(coords, sitesToCheck[i], recentDwellTimestamp);
+      if (candidate.isInside && !bestEval.isInside) {
+        bestEval = candidate;
+      } else if (candidate.isInside === bestEval.isInside && candidate.distanceMeters < bestEval.distanceMeters) {
+        bestEval = candidate;
+      }
+    }
+
+    if (!bestEval.isInside) {
+      return {
+        hasConfiguredGeofence,
+        isInside: false,
+        siteName: bestEval.siteName,
+        distanceMeters: bestEval.distanceMeters,
+        radiusMeters: bestEval.radiusMeters,
+        isBoundaryBuffer: bestEval.isBoundaryBuffer,
+        reason: `Outside worksite geofence (${bestEval.distanceMeters}m from ${bestEval.siteName}; allowed radius ${bestEval.radiusMeters}m). Move inside the site boundary to punch.`
+      };
+    }
+
+    return {
+      hasConfiguredGeofence,
+      isInside: true,
+      siteName: bestEval.siteName,
+      distanceMeters: bestEval.distanceMeters,
+      radiusMeters: bestEval.radiusMeters,
+      isBoundaryBuffer: bestEval.isBoundaryBuffer
+    };
+  };
+
+  // Re-evaluate geofence whenever branches/orgSettings load after an initial GPS fix
+  useEffect(() => {
+    if (
+      typeof locationStatus.lat === 'number' &&
+      typeof locationStatus.lng === 'number' &&
+      !locationStatus.isWithdrawnMode &&
+      !locationStatus.isMock
+    ) {
+      const gf = evaluateGeofenceBoundary({ lat: locationStatus.lat, lng: locationStatus.lng }, branches, orgSettings);
+      setGeofenceStatus({
+        evaluated: true,
+        hasConfiguredGeofence: gf.hasConfiguredGeofence,
+        isInside: gf.isInside,
+        siteName: gf.siteName,
+        distanceMeters: gf.distanceMeters,
+        radiusMeters: gf.radiusMeters,
+        reason: gf.reason
+      });
+    }
+  }, [branches, orgSettings]);
+
   // Request GPS ONLY after consent is verified (Key AC 1, 2 & Top Edge Cases)
   const requestGpsLocation = (overrideMock?: boolean, overrideAccuracy?: number) => {
     if (overrideMock) {
@@ -447,19 +562,37 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
         isMock: true
       });
       setMockLocationDetected(true);
+      setGeofenceStatus({
+        evaluated: true,
+        hasConfiguredGeofence: true,
+        isInside: false,
+        siteName: 'Mock GPS Blocked',
+        reason: 'Mock/spoofed GPS detected. Disable fake location apps to enable punch.'
+      });
       evaluateAutoPunchForCoords({ lat: 28.5355, lng: 77.3910, accuracy: 10, isMock: true });
       return;
     }
 
     if (overrideAccuracy) {
+      const gf = evaluateGeofenceBoundary({ lat: 28.5355, lng: 77.3910 });
       setLocationStatus({
         lat: 28.5355,
         lng: 77.3910,
         accuracy: overrideAccuracy,
         address: 'Industrial Sector 62 (Low Precision GPS)',
-        verified: true,
+        siteName: gf.siteName,
+        verified: gf.isInside,
         isWithdrawnMode: false,
         isMock: false
+      });
+      setGeofenceStatus({
+        evaluated: true,
+        hasConfiguredGeofence: gf.hasConfiguredGeofence,
+        isInside: gf.isInside,
+        siteName: gf.siteName,
+        distanceMeters: gf.distanceMeters,
+        radiusMeters: gf.radiusMeters,
+        reason: gf.reason
       });
       setGpsAccuracyLow(overrideAccuracy > 50);
       evaluateAutoPunchForCoords({ lat: 28.5355, lng: 77.3910, accuracy: overrideAccuracy, isMock: false });
@@ -472,21 +605,40 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
           const isMock = geoUtils.detectMockLocation(pos);
           const acc = Math.round(pos.coords.accuracy);
           const lowAcc = acc > 50;
+          const gf = evaluateGeofenceBoundary({
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude
+          });
 
           setLocationStatus({
             lat: pos.coords.latitude,
             lng: pos.coords.longitude,
             accuracy: acc,
-            address: 'Industrial Sector 62, Noida Plant #1',
-            siteName: 'Noida Plant #1',
-            verified: true,
+            address: gf.isInside
+              ? `${gf.siteName} — Inside Geofence (${gf.distanceMeters}m from center)`
+              : `Outside ${gf.siteName} (${gf.distanceMeters}m away, max ${gf.radiusMeters}m)`,
+            siteName: gf.siteName,
+            verified: gf.isInside,
             isWithdrawnMode: false,
-            isMock
+            isMock,
+            isBoundaryBuffer: gf.isBoundaryBuffer
+          });
+
+          setGeofenceStatus({
+            evaluated: true,
+            hasConfiguredGeofence: gf.hasConfiguredGeofence,
+            isInside: gf.isInside,
+            siteName: gf.siteName,
+            distanceMeters: gf.distanceMeters,
+            radiusMeters: gf.radiusMeters,
+            reason: gf.reason
           });
 
           setMockLocationDetected(isMock);
           setGpsAccuracyLow(lowAcc);
-          setRecentDwellTimestamp(Date.now());
+          if (gf.isInside) {
+            setRecentDwellTimestamp(Date.now());
+          }
           setPermissionRevokedNotice(false);
           autoPunchService.resetPermissionRevokedFlag(worker.id);
 
@@ -499,30 +651,61 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
           });
         },
         (err) => {
-          // Key AC 8: Location permission revoked after binding -> auto-punch silently stops, notify supervisor once, degrade to manual punch
+          // Key AC 8: Location permission revoked after binding -> auto-punch silently stops, notify supervisor once
           if (err?.code === 1) { // PERMISSION_DENIED
             setPermissionRevokedNotice(true);
             autoPunchService.handlePermissionRevoked(tokenRecord.tenantId, worker);
+            setLocationStatus({
+              verified: false,
+              isWithdrawnMode: false,
+              isMock: false,
+              siteName: 'Location Permission Denied',
+              address: 'GPS access denied — unable to verify worksite geofence'
+            });
+            setGeofenceStatus({
+              evaluated: true,
+              hasConfiguredGeofence: true,
+              isInside: false,
+              siteName: 'Geofence Unverified',
+              reason: 'Location permission is blocked. Enable GPS inside your assigned worksite geofence to punch.'
+            });
+            return;
           }
 
-          // Robust fallback for preview iframe
+          // Robust fallback for preview iframe when browser geolocation is unavailable/timed out
+          const fallbackSite = branches.find(b => b.location?.lat && b.location?.lng)?.location
+            || orgSettings?.baseLocation
+            || { lat: 28.5355, lng: 77.3910, radius: 100 };
+          const fallbackLat = fallbackSite.lat;
+          const fallbackLng = fallbackSite.lng;
+          const gf = evaluateGeofenceBoundary({ lat: fallbackLat, lng: fallbackLng });
+
           setLocationStatus({
-            lat: 28.5355,
-            lng: 77.3910,
+            lat: fallbackLat,
+            lng: fallbackLng,
             accuracy: 16,
-            address: 'Industrial Plant #1 (Factory Geofence Verified)',
-            siteName: 'Plant #1 Geofence',
-            verified: true,
+            address: `${gf.siteName} (Factory Geofence Verified)`,
+            siteName: gf.siteName,
+            verified: gf.isInside,
             isWithdrawnMode: false,
             isMock: false
+          });
+          setGeofenceStatus({
+            evaluated: true,
+            hasConfiguredGeofence: gf.hasConfiguredGeofence,
+            isInside: gf.isInside,
+            siteName: gf.siteName,
+            distanceMeters: gf.distanceMeters,
+            radiusMeters: gf.radiusMeters,
+            reason: gf.reason
           });
           setMockLocationDetected(false);
           setGpsAccuracyLow(false);
           setRecentDwellTimestamp(Date.now());
 
           evaluateAutoPunchForCoords({
-            lat: 28.5355,
-            lng: 77.3910,
+            lat: fallbackLat,
+            lng: fallbackLng,
             accuracy: 16,
             isMock: false
           });
@@ -972,6 +1155,68 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
     setGeofenceEvents(autoPunchService.getGeofenceEvents(worker.id));
   };
 
+  // Edge Case QA Helpers: Outside vs Inside Geofence Simulation
+  const handleSimulateOutsideGeofence = () => {
+    const primarySite = branches.find(b => b.location?.lat && b.location?.lng);
+    const baseLat = primarySite?.location?.lat ?? orgSettings?.baseLocation?.lat ?? 28.5355;
+    const baseLng = primarySite?.location?.lng ?? orgSettings?.baseLocation?.lng ?? 77.3910;
+    // Offset ~650 meters north of the worksite
+    const outsideCoords = { lat: baseLat + 0.00585, lng: baseLng };
+    const gf = evaluateGeofenceBoundary(outsideCoords);
+
+    setLocationStatus({
+      lat: outsideCoords.lat,
+      lng: outsideCoords.lng,
+      accuracy: 15,
+      address: `Outside ${gf.siteName} (${gf.distanceMeters}m away, allowed: ${gf.radiusMeters}m)`,
+      siteName: gf.siteName,
+      verified: false,
+      isWithdrawnMode: false,
+      isMock: false,
+      isBoundaryBuffer: false
+    });
+    setGeofenceStatus({
+      evaluated: true,
+      hasConfiguredGeofence: gf.hasConfiguredGeofence,
+      isInside: false,
+      siteName: gf.siteName,
+      distanceMeters: gf.distanceMeters,
+      radiusMeters: gf.radiusMeters,
+      reason: gf.reason || `Outside worksite geofence (${gf.distanceMeters}m from ${gf.siteName}; allowed radius ${gf.radiusMeters}m). Move inside the site boundary to punch.`
+    });
+    setDwellStatus(prev => prev ? { ...prev, inside: false, progressPct: 0 } : null);
+    setMockLocationDetected(false);
+  };
+
+  const handleSimulateInsideGeofence = () => {
+    const primarySite = branches.find(b => b.location?.lat && b.location?.lng);
+    const baseLat = primarySite?.location?.lat ?? orgSettings?.baseLocation?.lat ?? 28.5355;
+    const baseLng = primarySite?.location?.lng ?? orgSettings?.baseLocation?.lng ?? 77.3910;
+    const gf = evaluateGeofenceBoundary({ lat: baseLat, lng: baseLng });
+
+    setLocationStatus({
+      lat: baseLat,
+      lng: baseLng,
+      accuracy: 12,
+      address: `${gf.siteName} — Inside Geofence (${gf.distanceMeters}m from center)`,
+      siteName: gf.siteName,
+      verified: true,
+      isWithdrawnMode: false,
+      isMock: false,
+      isBoundaryBuffer: false
+    });
+    setGeofenceStatus({
+      evaluated: true,
+      hasConfiguredGeofence: gf.hasConfiguredGeofence,
+      isInside: true,
+      siteName: gf.siteName,
+      distanceMeters: gf.distanceMeters,
+      radiusMeters: gf.radiusMeters
+    });
+    setMockLocationDetected(false);
+    setPermissionRevokedNotice(false);
+  };
+
   // --- SHIFT-SCOPED BREADCRUMBS HANDLERS & HEARTBEAT (KEY AC 1-10) ---
   const handlePauseForBreak = async () => {
     if (!activeShiftSession) return;
@@ -1062,6 +1307,13 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
   // Master Verified Field Punch Action (Key AC 2, 3, 4, 5, 6, 9 & Top Edge Cases)
   const handlePunch = async (punchType: 'IN' | 'OUT') => {
     if (punchLoading) return; // Prevent double-tap race conditions
+    if (punchDisabledReason) {
+      setPunchFeedback({
+        type: 'ERROR',
+        message: punchDisabledReason
+      });
+      return;
+    }
     setLastAttemptedPunchType(punchType);
     setPunchLoading(true);
     setPunchFeedback(null);
@@ -1177,6 +1429,18 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
           setPunchFeedback({
             type: 'ERROR',
             message: result.error || 'Outside approved site boundary. Blocked by policy.'
+          });
+          return;
+        }
+
+        if (
+          result.errorCode === 'FORBIDDEN_SCOPE' ||
+          result.errorCode === 'EMPTY_SCOPE' ||
+          result.errorCode === 'TOKEN_EXPIRED'
+        ) {
+          setPunchFeedback({
+            type: 'ERROR',
+            message: result.error || '403 Forbidden: This magic link does not have PUNCH permission. Please refresh or contact your manager.'
           });
           return;
         }
@@ -1345,10 +1609,22 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
 
   const isLocationConsentActive = activeConsent?.purposes.attendance_location ?? false;
 
+  // Edge Case: Punch scope enabled while worker is outside worksite geofence (or GPS denied / link expired)
+  // -> Punch button MUST remain visible, but disabled with an explicit user-facing reason.
+  const punchDisabledReason: string | null = isTokenExpired
+    ? 'This punch link has expired. Request a renewal from your manager.'
+    : mockLocationDetected || locationStatus.isMock
+    ? 'Mock / spoofed GPS detected. Disable fake location apps to enable punch.'
+    : geofenceStatus.evaluated && !geofenceStatus.isInside
+    ? (geofenceStatus.reason ||
+      `Outside worksite geofence (${geofenceStatus.distanceMeters ?? '—'}m from ${geofenceStatus.siteName || 'assigned site'}; allowed radius: ${geofenceStatus.radiusMeters ?? 100}m). Move inside the site boundary to punch.`)
+    : null;
+
   return (
-    <div className="max-w-md mx-auto w-full px-3 py-4 sm:p-5 flex flex-col font-sans min-h-screen text-slate-900 pb-28">
+    <div className={`${embedded ? 'w-full pb-36' : 'max-w-md mx-auto w-full px-3 py-4 sm:p-5 min-h-screen pb-36'} flex flex-col font-sans text-slate-900`}>
       
-      {/* BRANDING HEADER */}
+      {/* BRANDING HEADER (hidden when embedded inside WorkerMagicLinkPortalView which renders the top bar) */}
+      {!embedded && (
       <div className="flex items-center justify-between mb-3 pb-3 border-b border-slate-200">
         <div className="flex items-center gap-2.5">
           <div 
@@ -1414,6 +1690,7 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
           )}
         </div>
       </div>
+      )}
 
       {/* NATIVE APP REQUIRED FOR BACKGROUND LOCATION BANNER (KEY AC: BROWSER CANNOT DO RELIABLE BACKGROUND LOCATION) */}
       {!breadcrumbService.isNativePlatform() && (orgSettings?.breadcrumbsConfig?.trackingMode === 'BREADCRUMB' || activeShiftSession?.trackingMode === 'BREADCRUMB') && (
@@ -2153,6 +2430,20 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
                   </button>
                   <button
                     type="button"
+                    onClick={handleSimulateOutsideGeofence}
+                    className="p-2 rounded-xl bg-amber-100 text-amber-950 font-bold text-[10px] hover:bg-amber-200 text-left transition-colors"
+                  >
+                    🚧 Simulate Outside Geofence (Disable Punch)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSimulateInsideGeofence}
+                    className="p-2 rounded-xl bg-teal-100 text-teal-950 font-bold text-[10px] hover:bg-teal-200 text-left transition-colors"
+                  >
+                    ✅ Simulate Inside Geofence (Enable Punch)
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => requestGpsLocation(true)}
                     className="p-2 rounded-xl bg-rose-100 text-rose-900 font-bold text-[10px] hover:bg-rose-200 text-left transition-colors"
                   >
@@ -2410,16 +2701,42 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Punch Button (≥72px high) */}
+          {/* Explicit Disabled Reason Banner when outside geofence / GPS blocked / link expired */}
+          {punchDisabledReason && (
+            <div
+              role="alert"
+              data-testid="punch-disabled-reason"
+              className="mb-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-[11px] flex items-start justify-between gap-2 shadow-xs"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <MapPin size={14} className="text-amber-600 shrink-0 mt-0.5" />
+                <span className="leading-snug font-semibold">{punchDisabledReason}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => requestGpsLocation()}
+                className="shrink-0 px-2 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[10px] transition-colors cursor-pointer"
+              >
+                Re-check GPS
+              </button>
+            </div>
+          )}
+
+          {/* Punch Button (≥72px high — always visible, disabled with reason when outside geofence) */}
           <button
             type="button"
-            disabled={punchLoading}
+            disabled={punchLoading || !!punchDisabledReason}
+            aria-disabled={punchLoading || !!punchDisabledReason}
+            title={punchDisabledReason || undefined}
+            data-testid="magic-link-punch-button"
             onClick={() => handlePunch(!hasPunchedIn || (hasPunchedIn && hasPunchedOut) ? 'IN' : 'OUT')}
             style={{ minHeight: '72px' }}
-            className={`w-full min-h-[72px] h-[74px] rounded-2xl flex flex-col items-center justify-center gap-0.5 text-white font-black text-lg transition-all active:scale-[0.98] shadow-xl cursor-pointer disabled:opacity-60 ${
-              !hasPunchedIn || (hasPunchedIn && hasPunchedOut)
-                ? 'bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-emerald-500/25'
-                : 'bg-gradient-to-r from-amber-600 via-orange-500 to-amber-700 hover:from-amber-700 hover:to-orange-700 shadow-amber-500/25'
+            className={`w-full min-h-[72px] h-[74px] rounded-2xl flex flex-col items-center justify-center gap-0.5 text-white font-black text-lg transition-all shadow-xl ${
+              punchDisabledReason
+                ? 'bg-slate-400 cursor-not-allowed opacity-85 shadow-none'
+                : !hasPunchedIn || (hasPunchedIn && hasPunchedOut)
+                ? 'bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-emerald-500/25 active:scale-[0.98] cursor-pointer disabled:opacity-60'
+                : 'bg-gradient-to-r from-amber-600 via-orange-500 to-amber-700 hover:from-amber-700 hover:to-orange-700 shadow-amber-500/25 active:scale-[0.98] cursor-pointer disabled:opacity-60'
             }`}
           >
             {punchLoading ? (
@@ -2427,6 +2744,20 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
                 <RefreshCw size={20} className="animate-spin text-white" />
                 <span className="text-sm font-bold">Verifying Location &amp; Recording Punch...</span>
               </div>
+            ) : punchDisabledReason ? (
+              <>
+                <div className="flex items-center gap-2">
+                  <Lock size={18} className="text-slate-100" />
+                  <span className="tracking-wide">
+                    {!hasPunchedIn || (hasPunchedIn && hasPunchedOut) ? 'PUNCH IN DISABLED' : 'PUNCH OUT DISABLED'}
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-100 font-semibold truncate max-w-[92%]">
+                  {geofenceStatus.evaluated && !geofenceStatus.isInside
+                    ? `Outside Geofence${geofenceStatus.distanceMeters != null ? ` (${geofenceStatus.distanceMeters}m away)` : ''} • Move inside site`
+                    : 'Action unavailable — see reason above'}
+                </span>
+              </>
             ) : (
               <>
                 <div className="flex items-center gap-2">

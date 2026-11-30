@@ -1,7 +1,9 @@
 import { 
   Worker, 
   WorkerAccessToken, 
-  MagicLinkScope, 
+  MagicLinkScope,
+  CanonicalMagicLinkScope,
+  PrimaryMagicLinkScope,
   MagicLinkChannel, 
   DeviceAccessEntry,
   RevocationReason,
@@ -62,6 +64,141 @@ const BOUND_DEVICES_KEY = 'workforce_bound_devices';
 const MAGIC_LINK_BASE_URL_KEY = 'workforce_magic_link_base_url';
 const MAX_ACCESS_LOG_ENTRIES = 100;
 const FIRESTORE_OP_TIMEOUT_MS = 6000;
+
+/**
+ * Session-only in-memory scope map (NOT persisted to localStorage).
+ * Cleared automatically on every page refresh so manager scope edits in Firestore
+ * are always reflected immediately on the worker's next refresh.
+ */
+const sessionScopeCache = new Map<string, CanonicalMagicLinkScope[]>();
+
+export const PRIMARY_MAGIC_LINK_SCOPES: PrimaryMagicLinkScope[] = [
+  'PAYSLIP',
+  'ATTENDANCE',
+  'SCHEDULE',
+  'PUNCH',
+];
+
+export const MAGIC_LINK_SCOPE_META: Record<
+  CanonicalMagicLinkScope,
+  { label: string; shortLabel: string; description: string; routeSegment: string }
+> = {
+  PAYSLIP: {
+    label: 'Payslip',
+    shortLabel: 'Payslip',
+    description: 'Salary & Deductions',
+    routeSegment: 'payslip',
+  },
+  ATTENDANCE: {
+    label: 'Attendance Logs',
+    shortLabel: 'Attendance',
+    description: 'Monthly Logs & Hours',
+    routeSegment: 'attendance',
+  },
+  SCHEDULE: {
+    label: 'Duty Schedule',
+    shortLabel: 'Schedule',
+    description: 'Shift & Weekly Offs',
+    routeSegment: 'schedule',
+  },
+  PUNCH: {
+    label: 'Mobile Punch',
+    shortLabel: 'Punch',
+    description: '1-Tap Geofenced Punch',
+    routeSegment: 'punch',
+  },
+  SALARY_RESTRUCTURE: {
+    label: 'Revision Notice',
+    shortLabel: 'Salary Revision',
+    description: '50% Wage Rule Consent',
+    routeSegment: 'revision',
+  },
+  POSH_COMPLAINT: {
+    label: 'POSH Report',
+    shortLabel: 'POSH ICC',
+    description: 'Encrypted Safety Report',
+    routeSegment: 'posh',
+  },
+};
+
+export function normalizeMagicLinkScope(raw?: unknown): CanonicalMagicLinkScope | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(/^\/+|\/+$/g, '').toUpperCase();
+  if (!cleaned) return null;
+  switch (cleaned) {
+    case 'PAYSLIP':
+    case 'PAYSLIPS':
+    case 'SALARY':
+      return 'PAYSLIP';
+    case 'ATTENDANCE':
+    case 'ATTENDANCE_SUMMARY':
+    case 'ATTENDANCE-LOGS':
+    case 'LOGS':
+      return 'ATTENDANCE';
+    case 'SCHEDULE':
+    case 'DUTY-SCHEDULE':
+    case 'ROSTER':
+    case 'SHIFT':
+      return 'SCHEDULE';
+    case 'PUNCH':
+    case 'MOBILE-PUNCH':
+    case 'CHECKIN':
+      return 'PUNCH';
+    case 'SALARY_RESTRUCTURE':
+    case 'SALARY-RESTRUCTURE':
+    case 'REVISION':
+      return 'SALARY_RESTRUCTURE';
+    case 'POSH_COMPLAINT':
+    case 'POSH':
+      return 'POSH_COMPLAINT';
+    default:
+      return null;
+  }
+}
+
+export function routeSegmentToMagicLinkScope(segment?: string | null): CanonicalMagicLinkScope | null {
+  return normalizeMagicLinkScope(segment);
+}
+
+/**
+ * Normalizes a MagicLink's scopes into a deduplicated canonical array.
+ * IMPORTANT: If `scopesInput` is explicitly an array (including `[]`), it is treated as authoritative
+ * and does NOT fall back to the legacy `scope` string so empty-permission links are strictly enforced.
+ */
+export function normalizeMagicLinkScopes(
+  scopesInput?: unknown,
+  legacyScope?: unknown
+): CanonicalMagicLinkScope[] {
+  if (Array.isArray(scopesInput)) {
+    const out: CanonicalMagicLinkScope[] = [];
+    for (const item of scopesInput) {
+      const normalized = normalizeMagicLinkScope(item);
+      if (normalized && !out.includes(normalized)) {
+        out.push(normalized);
+      }
+    }
+    return out;
+  }
+
+  if (Array.isArray(legacyScope)) {
+    const out: CanonicalMagicLinkScope[] = [];
+    for (const item of legacyScope) {
+      const normalized = normalizeMagicLinkScope(item);
+      if (normalized && !out.includes(normalized)) {
+        out.push(normalized);
+      }
+    }
+    return out;
+  }
+
+  const single = normalizeMagicLinkScope(legacyScope);
+  return single ? [single] : [];
+}
+
+export function formatScopesList(scopes: CanonicalMagicLinkScope[]): string {
+  if (!scopes || scopes.length === 0) return 'No Permissions';
+  return scopes.map((s) => MAGIC_LINK_SCOPE_META[s]?.shortLabel || s).join(', ');
+}
 
 export function normalizeMagicLinkBaseUrl(rawUrl?: string | null): string {
   const trimmed = (rawUrl || '').trim();
@@ -283,7 +420,8 @@ export interface FirestoreMagicLinkDocument {
   workerId: string;
   workerName: string;
   workerPhone?: string;
-  scope: MagicLinkScope;
+  scopes: CanonicalMagicLinkScope[];
+  scope?: MagicLinkScope | '';
   channel: MagicLinkChannel;
   issuedBy: string;
   issuedAt: string;
@@ -405,9 +543,15 @@ const sanitizeAccessLog = (entries?: DeviceAccessEntry[]): DeviceAccessEntry[] =
  * Security: The raw bearer token (wft_...) is NEVER persisted to Firestore; only its SHA-256 tokenHash is stored.
  */
 const toFirestoreMagicLinkDoc = (
-  record: Partial<WorkerAccessToken> & { tokenHash: string; tenantId: string; workerId: string }
+  record: Partial<Omit<WorkerAccessToken, 'scope'>> & {
+    scope?: MagicLinkScope | '';
+    tokenHash: string;
+    tenantId: string;
+    workerId: string;
+  }
 ): FirestoreMagicLinkDocument => {
   const nowIso = new Date().toISOString();
+  const normalizedScopes = normalizeMagicLinkScopes(record.scopes, record.scope);
   return {
     tokenHash: record.tokenHash,
     ...(record.id ? { id: record.id } : {}),
@@ -415,7 +559,8 @@ const toFirestoreMagicLinkDoc = (
     workerId: record.workerId,
     workerName: record.workerName || 'Worker',
     ...(record.workerPhone ? { workerPhone: record.workerPhone } : {}),
-    scope: record.scope || 'PAYSLIP',
+    scopes: normalizedScopes,
+    scope: normalizedScopes[0] || '',
     channel: record.channel || 'WHATSAPP',
     issuedBy: record.issuedBy || 'system',
     issuedAt: record.issuedAt || nowIso,
@@ -438,13 +583,26 @@ const toFirestoreMagicLinkDoc = (
   };
 };
 
-// Local cache helpers (localStorage acts as cache; Firestore is the source of truth)
+// Local cache helpers (localStorage stores non-permission token metadata only;
+// scopes are NEVER cached in localStorage so Firestore scope edits take effect immediately on refresh)
 const getStoredTokens = (): WorkerAccessToken[] => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) {
+        return parsed.map((item: any) => {
+          const cachedScopes =
+            typeof item?.tokenHash === 'string' && sessionScopeCache.has(item.tokenHash)
+              ? sessionScopeCache.get(item.tokenHash)!
+              : [];
+          return {
+            ...item,
+            scopes: cachedScopes,
+            scope: cachedScopes[0],
+          } as WorkerAccessToken;
+        });
+      }
     }
   } catch (e) {
     console.warn('Failed to parse magic tokens from storage:', e);
@@ -454,16 +612,29 @@ const getStoredTokens = (): WorkerAccessToken[] => {
 
 const saveStoredTokens = (tokens: WorkerAccessToken[]) => {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(tokens));
+    // Explicitly strip `scopes` and `scope` so permissions are NEVER cached in localStorage
+    const sanitizedForStorage = tokens.map((tok) => {
+      if (tok.tokenHash && Array.isArray(tok.scopes)) {
+        sessionScopeCache.set(tok.tokenHash, [...tok.scopes]);
+      }
+      const { scopes: _stripScopes, scope: _stripScope, ...rest } = tok;
+      return rest;
+    });
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizedForStorage));
   } catch (e) {
     console.warn('Failed to persist magic tokens to storage:', e);
   }
 };
 
 /**
- * Deduplicated upsert into localStorage cache keyed by tokenHash (preventing duplicate cache entries)
+ * Deduplicated upsert into localStorage metadata cache keyed by tokenHash.
+ * Scopes are kept strictly in JS session memory (never written to localStorage).
  */
 const upsertStoredToken = (record: WorkerAccessToken): WorkerAccessToken => {
+  const normalizedScopes = normalizeMagicLinkScopes(record.scopes, record.scope);
+  if (record.tokenHash) {
+    sessionScopeCache.set(record.tokenHash, normalizedScopes);
+  }
   const tokens = getStoredTokens();
   const idx = tokens.findIndex(
     (t) =>
@@ -481,6 +652,8 @@ const upsertStoredToken = (record: WorkerAccessToken): WorkerAccessToken => {
     const merged: WorkerAccessToken = {
       ...existing,
       ...record,
+      scopes: normalizedScopes,
+      scope: normalizedScopes[0],
       token: preservedRawToken,
       revoked: Boolean(existing.revoked || record.revoked),
       accessLog: sanitizeAccessLog([...(existing.accessLog || []), ...(record.accessLog || [])]),
@@ -489,9 +662,14 @@ const upsertStoredToken = (record: WorkerAccessToken): WorkerAccessToken => {
     saveStoredTokens(tokens);
     return merged;
   }
-  const updatedList = [record, ...tokens];
+  const normalizedRecord: WorkerAccessToken = {
+    ...record,
+    scopes: normalizedScopes,
+    scope: normalizedScopes[0],
+  };
+  const updatedList = [normalizedRecord, ...tokens];
   saveStoredTokens(updatedList);
-  return record;
+  return normalizedRecord;
 };
 
 const fromFirestoreMagicLinkDoc = (
@@ -508,6 +686,10 @@ const fromFirestoreMagicLinkDoc = (
       ? localMatch.token
       : tokenHash;
 
+  // Authoritative scopes straight from Firestore (preserves explicit `[]`)
+  const scopes = normalizeMagicLinkScopes(data.scopes, data.scope);
+  sessionScopeCache.set(tokenHash, scopes);
+
   return {
     id: data.id || localMatch?.id || `token-${tokenHash.slice(0, 12)}`,
     token: resolvedToken,
@@ -516,7 +698,8 @@ const fromFirestoreMagicLinkDoc = (
     workerId: data.workerId || '',
     workerName: data.workerName || localMatch?.workerName || 'Worker',
     workerPhone: data.workerPhone ?? localMatch?.workerPhone,
-    scope: (data.scope || 'PAYSLIP') as MagicLinkScope,
+    scopes,
+    scope: scopes[0],
     channel: (data.channel || 'WHATSAPP') as MagicLinkChannel,
     issuedBy: data.issuedBy || 'system',
     issuedAt: data.issuedAt || new Date().toISOString(),
@@ -655,6 +838,8 @@ export type MagicLinkVerificationErrorCode =
   | 'REVOKED'
   | 'EXPIRED'
   | 'TENANT_SUSPENDED'
+  | 'EMPTY_SCOPE'
+  | 'FORBIDDEN_SCOPE'
   | 'NETWORK_TIMEOUT'
   | 'FIRESTORE_READ_ERROR';
 
@@ -766,12 +951,17 @@ const fetchAuthoritativeToken = async (
   }
 
   if (lookup.status === 'NOT_FOUND') {
-    const pendingInQueue =
-      localMatch?.syncStatus === 'PENDING_LOCAL' ||
-      syncService
-        .getCachedQueue()
-        .some((q) => q.entityType === 'MAGIC_LINK' && q.recordId === tokenHash);
-    if (localMatch && pendingInQueue) {
+    const queuedItem = syncService
+      .getCachedQueue()
+      .find((q) => q.entityType === 'MAGIC_LINK' && q.recordId === tokenHash);
+    if (queuedItem?.payload) {
+      const hydrated = fromFirestoreMagicLinkDoc(tokenHash, queuedItem.payload, rawToken);
+      return {
+        record: { ...hydrated, syncStatus: 'PENDING_LOCAL', persistedToFirestore: false },
+        source: 'offline_queue',
+      };
+    }
+    if (localMatch && localMatch.syncStatus === 'PENDING_LOCAL' && sessionScopeCache.has(tokenHash)) {
       return { record: localMatch, source: 'offline_queue' };
     }
     return { record: null, source: 'firestore' };
@@ -960,7 +1150,7 @@ export function validateWorkerPhone(phone?: string): {
  */
 export function formatMagicMessage(
   worker: Worker,
-  scope: MagicLinkScope,
+  scopeOrScopes: MagicLinkScope | MagicLinkScope[],
   linkUrl: string,
   ttlHours: number,
   targetMonth?: string,
@@ -971,18 +1161,29 @@ export function formatMagicMessage(
   const monthDate = new Date(parseInt(year), parseInt(monthNum) - 1);
   const monthName = monthDate.toLocaleString('en-US', { month: 'short', year: 'numeric' });
 
-  if (scope === 'PAYSLIP') {
+  const scopes = Array.isArray(scopeOrScopes)
+    ? normalizeMagicLinkScopes(scopeOrScopes)
+    : normalizeMagicLinkScopes(undefined, scopeOrScopes);
+
+  if (scopes.length > 1) {
+    const scopeLabels = formatScopesList(scopes);
+    return `नमस्ते ${worker.name}! आपका WorkForce पोर्टल लिंक तैयार है (${scopeLabels}) / Your worker portal link (${scopeLabels}) for ${monthName} is ready:\n🔗 ${linkUrl}\n(Link expires in ${ttlHours}h)`;
+  }
+
+  const singleScope = scopes[0] || 'ATTENDANCE';
+
+  if (singleScope === 'PAYSLIP') {
     return `नमस्ते ${worker.name}! आपकी ${monthName} की payslip तैयार है / Your payslip is ready:\n🔗 ${linkUrl}\n(Link expires in ${ttlHours}h)`;
-  } else if (scope === 'SCHEDULE') {
+  } else if (singleScope === 'SCHEDULE') {
     return `नमस्ते ${worker.name}! आपका कार्य शेड्यूल तैयार है / Your work schedule is ready:\n🔗 ${linkUrl}\n(Link expires in ${ttlHours}h)`;
-  } else if (scope === 'PUNCH' || (scope as string) === 'punch') {
+  } else if (singleScope === 'PUNCH') {
     return `नमस्ते ${worker.name}! आपकी दैनिक हाजिरी (One-Tap Punch) लिंक तैयार है / Your daily punch link is ready:\n🔗 ${linkUrl}\n(Link expires in ${ttlHours}h)`;
-  } else if (scope === 'SALARY_RESTRUCTURE') {
+  } else if (singleScope === 'SALARY_RESTRUCTURE') {
     const basicLine = restructureSummary
       ? `Basic ₹${restructureSummary.oldBasic.toLocaleString('en-IN')} -> ₹${restructureSummary.newBasic.toLocaleString('en-IN')} (Total CTC unchanged ₹${restructureSummary.totalRemuneration.toLocaleString('en-IN')}, effective ${restructureSummary.effectiveDate}). `
       : '';
     return `नमस्ते ${worker.name}! Labour Code 50% नियम के अनुसार आपका वेतन विवरण अपडेट हुआ है। ${basicLine}कृपया इस लिंक पर क्लिक करके अपनी सहमति/स्वीकृति (Acknowledge) दर्ज करें / Please review and acknowledge your salary breakup:\n🔗 ${linkUrl}\n(Link expires in ${ttlHours}h)`;
-  } else if (scope === 'POSH_COMPLAINT') {
+  } else if (singleScope === 'POSH_COMPLAINT') {
     return `नमस्ते ${worker.name}! गोपनीय कार्यस्थल सुरक्षा (POSH ICC) पोर्टल लिंक तैयार है / Your confidential POSH complaint & ICC support link is ready:\n🔗 ${linkUrl}\n(Encrypted at rest · Link expires in ${ttlHours}h)`;
   } else {
     return `नमस्ते ${worker.name}! आपकी उपस्थिति रिपोर्ट तैयार है / Your attendance summary is ready:\n🔗 ${linkUrl}\n(Link expires in ${ttlHours}h)`;
@@ -991,12 +1192,14 @@ export function formatMagicMessage(
 
 export const magicLinkService = {
   /**
-   * Generates a secure, scoped WorkerAccessToken and WhatsApp/SMS bridges
+   * Generates a secure, scope-enforced WorkerAccessToken and WhatsApp/SMS bridges.
+   * Requires at least one scope in `scopes` (or legacy `scope`) and persists the `scopes` array to Firestore.
    */
   createWorkerMagicLink: async (params: {
     tenantId: string;
     worker: Worker;
-    scope: MagicLinkScope;
+    scopes?: MagicLinkScope[];
+    scope?: MagicLinkScope;
     channel: MagicLinkChannel;
     issuedBy: string;
     ttlHours?: number; // 24, 48, 72, 168 (default 72)
@@ -1014,6 +1217,15 @@ export const magicLinkService = {
     persistedToFirestore?: boolean;
     queuedOffline?: boolean;
   }> => {
+    const resolvedScopes =
+      params.scopes !== undefined
+        ? normalizeMagicLinkScopes(params.scopes)
+        : normalizeMagicLinkScopes(undefined, params.scope);
+
+    if (resolvedScopes.length === 0) {
+      throw new Error('Please select at least one scope (PAYSLIP, ATTENDANCE, SCHEDULE, or PUNCH).');
+    }
+
     const ttlHours = params.ttlHours || 72;
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
@@ -1033,7 +1245,8 @@ export const magicLinkService = {
       workerId: params.worker.id,
       workerName: params.worker.name,
       workerPhone: params.worker.phone,
-      scope: params.scope,
+      scopes: resolvedScopes,
+      scope: resolvedScopes[0],
       channel: params.channel,
       issuedBy: params.issuedBy,
       issuedAt: nowIso,
@@ -1051,12 +1264,10 @@ export const magicLinkService = {
       ...(params.restructureSummary ? { restructureSummary: params.restructureSummary } : {}),
     };
 
-    // Write to localStorage cache immediately (deduplicated by tokenHash)
+    // Store non-permission metadata in localStorage cache (scopes stay out of localStorage)
     upsertStoredToken(tokenRecord);
 
     // Persist to central Firestore collection `magicLinks` using `tokenHash` as document ID
-    // Edge Case 1 (Offline Manager): If offline or write fails, queue in E2 offline sync queue.
-    // Edge Case 2 (Duplicate Prevention): Using `tokenHash` as document ID prevents duplicate records.
     let persistedToFirestore = false;
     let queuedOffline = false;
 
@@ -1089,7 +1300,7 @@ export const magicLinkService = {
     const { cleanPhone } = validateWorkerPhone(params.worker.phone);
     const messageText = formatMagicMessage(
       params.worker,
-      params.scope,
+      resolvedScopes,
       universalUrl,
       ttlHours,
       params.targetMonth,
@@ -1114,7 +1325,8 @@ export const magicLinkService = {
         details: {
           workerId: params.worker.id,
           workerName: params.worker.name,
-          scope: params.scope,
+          scopes: resolvedScopes,
+          scope: resolvedScopes[0],
           channel: params.channel,
           expiresAt,
           ttlHours,
@@ -1139,6 +1351,67 @@ export const magicLinkService = {
       persistedToFirestore,
       queuedOffline,
     };
+  },
+
+  /**
+   * Updates the granted scopes array on an existing MagicLink document in Firestore.
+   * Because scopes are never cached in localStorage and verification reads fresh from Firestore,
+   * the change takes effect immediately on the worker's next page refresh (or live poll).
+   */
+  updateMagicLinkScopes: async (
+    tokenOrHash: string,
+    newScopes: MagicLinkScope[],
+    updatedBy: string
+  ): Promise<{ updated: boolean; tokenRecord?: WorkerAccessToken; persistedToFirestore?: boolean }> => {
+    if (!tokenOrHash) return { updated: false };
+    const { record } = await fetchAuthoritativeToken(tokenOrHash);
+    if (!record) return { updated: false };
+
+    const normalizedScopes = normalizeMagicLinkScopes(newScopes);
+    const nowIso = new Date().toISOString();
+    const updatedRecord: WorkerAccessToken = {
+      ...record,
+      scopes: normalizedScopes,
+      scope: normalizedScopes[0],
+      updatedAt: nowIso,
+    };
+
+    upsertStoredToken(updatedRecord);
+
+    let persistedToFirestore = false;
+    if (isDeviceOnline()) {
+      try {
+        await persistTokenDocumentToFirestore(updatedRecord);
+        updatedRecord.syncStatus = 'SYNCED';
+        updatedRecord.persistedToFirestore = true;
+        persistedToFirestore = true;
+      } catch {
+        await queueMagicLinkForOfflineSync(updatedRecord);
+      }
+    } else {
+      await queueMagicLinkForOfflineSync(updatedRecord);
+    }
+
+    try {
+      await tenantSecurityService.logTenantAccess({
+        tenantId: updatedRecord.tenantId,
+        userId: updatedBy,
+        userEmail: updatedBy,
+        userRole: 'SUPERVISOR',
+        action: 'UPDATE_MAGIC_LINK_SCOPES',
+        resource: `${MAGIC_LINKS_COLLECTION}/${updatedRecord.tokenHash}`,
+        status: 'SUCCESS',
+        details: {
+          workerId: updatedRecord.workerId,
+          workerName: updatedRecord.workerName,
+          previousScopes: record.scopes,
+          newScopes: normalizedScopes,
+          persistedToFirestore,
+        },
+      });
+    } catch {}
+
+    return { updated: true, tokenRecord: updatedRecord, persistedToFirestore };
   },
 
   /**
@@ -1199,18 +1472,20 @@ export const magicLinkService = {
   },
 
   /**
-   * Real-time check to verify if a token is still active (used for 60s lifecycle polling).
+   * Real-time check to verify if a token is still active (used for 10s lifecycle polling).
    * Queries Firestore (magicLinks/{tokenHash}) as the source of truth so revocations
-   * performed on any manager device take effect across all worker devices.
+   * and scope edits performed on any manager device take effect across all worker devices.
    */
   checkTokenStatus: async (
     token: string
   ): Promise<{
     active: boolean;
+    httpStatus?: number;
     error?: string;
     errorCode?: MagicLinkVerificationErrorCode;
     revocationReason?: string;
     expiresAt?: string;
+    scopes?: CanonicalMagicLinkScope[];
     tokenRecord?: WorkerAccessToken;
   }> => {
     if (!token) return { active: false, errorCode: 'MISSING_TOKEN', error: 'No token provided' };
@@ -1252,28 +1527,50 @@ export const magicLinkService = {
         tokenRecord: record,
       };
     }
-    return { active: true, tokenRecord: record };
+    const allowedScopes = normalizeMagicLinkScopes(record.scopes, record.scope);
+    if (allowedScopes.length === 0) {
+      return {
+        active: false,
+        httpStatus: 403,
+        errorCode: 'EMPTY_SCOPE',
+        scopes: [],
+        error: 'This link has no permissions. Please contact your manager.',
+        tokenRecord: { ...record, scopes: [], scope: undefined },
+      };
+    }
+    return {
+      active: true,
+      scopes: allowedScopes,
+      tokenRecord: { ...record, scopes: allowedScopes, scope: allowedScopes[0] },
+    };
   },
 
   /**
-   * Verifies a magic link token with localStorage-first lookup and Firestore server-side fallback:
-   * 1. Checks localStorage first. If found and valid (not revoked, not expired), proceeds immediately.
-   * 2. If not found locally (e.g., opened on the worker's own phone), queries Firestore `magicLinks/{tokenHash}`.
-   * 3. Validates `revoked` (including revocation reason) and `expiresAt` (including exact expiry date).
-   * 4. On Firestore read failure/timeout, returns a clear retryable error instead of hanging.
-   * 5. Hydrates the valid tokenRecord into local cache, tracks multi-device access, and persists `accessLog`.
+   * Verifies a magic link token directly against Firestore `magicLinks/{tokenHash}` (source of truth):
+   * 1. Always fetches fresh permissions from Firestore (NEVER caches scopes in localStorage) so
+   *    manager edits to link scopes take effect immediately on the worker's next page refresh.
+   * 2. Validates `revoked`, tenant suspension, and `expiresAt`.
+   * 3. Enforces dynamic scopes:
+   *    - Empty `scopes` array -> returns HTTP 403 `EMPTY_SCOPE` with exact required message.
+   *    - Requested restricted route (e.g. `/w/:token/payslip`) not in `scopes` -> returns HTTP 403 `FORBIDDEN_SCOPE`
+   *      and records a DENIED security audit log entry.
+   * 4. Tracks multi-device access and persists `accessLog`.
    */
   verifyAndTrackAccess: async (
     token: string,
-    userAgentInput?: string
+    userAgentInput?: string,
+    requestedRoute?: string | null
   ): Promise<{
     isValid: boolean;
+    httpStatus?: number;
     error?: string;
     errorCode?: MagicLinkVerificationErrorCode;
+    forbiddenScope?: string;
+    allowedScopes?: CanonicalMagicLinkScope[];
     revocationReason?: string;
     expiresAt?: string;
     canRetry?: boolean;
-    verificationSource?: 'local_cache' | 'firestore';
+    verificationSource?: 'local_cache' | 'firestore' | 'offline_queue';
     tokenRecord?: WorkerAccessToken;
     isFlagged?: boolean;
     isProvisional?: boolean;
@@ -1283,6 +1580,7 @@ export const magicLinkService = {
     if (!token || typeof token !== 'string' || !token.trim()) {
       return {
         isValid: false,
+        httpStatus: 400,
         errorCode: 'MISSING_TOKEN',
         error: 'Invalid or missing magic link token.',
       };
@@ -1290,88 +1588,71 @@ export const magicLinkService = {
 
     const trimmedToken = token.trim();
     const now = new Date();
-
-    // Step 1: Check localStorage first
-    const localTokens = getStoredTokens();
-    const localMatch =
-      localTokens.find((t) => t.token === trimmedToken || t.tokenHash === trimmedToken) || null;
+    const { tokenHash, rawToken } = await resolveTokenHash(trimmedToken);
 
     let record: WorkerAccessToken | null = null;
-    let verificationSource: 'local_cache' | 'firestore' = 'local_cache';
+    let verificationSource: 'local_cache' | 'firestore' | 'offline_queue' = 'firestore';
 
-    const localIsRevoked = Boolean(localMatch?.revoked);
-    const localIsExpired = localMatch ? now > new Date(localMatch.expiresAt) : false;
+    // Step 1: Always fetch fresh from Firestore server first (NO localStorage scope caching)
+    const firestoreResult = await fetchTokenFromFirestoreByHash(tokenHash, rawToken);
 
-    if (localMatch && !localIsRevoked && !localIsExpired) {
-      // Found locally and valid — proceed immediately
-      record = { ...localMatch };
-      verificationSource = 'local_cache';
-    } else if (localMatch && localIsRevoked) {
-      // Already revoked locally — monotonic revocation
-      record = { ...localMatch };
-      verificationSource = 'local_cache';
+    if (firestoreResult.status === 'FOUND') {
+      record = { ...firestoreResult.record };
+      verificationSource = 'firestore';
     } else {
-      // Step 2: Not found locally (or locally expired, check Firestore in case of rolling TTL renewal)
-      const { tokenHash, rawToken } = await resolveTokenHash(trimmedToken);
-      const firestoreResult = await fetchTokenFromFirestoreByHash(tokenHash, rawToken);
+      // Check E2 IndexedDB offline queue only for links created offline and awaiting first Firestore sync
+      const queuedItem = syncService
+        .getCachedQueue()
+        .find((q) => q.entityType === 'MAGIC_LINK' && q.recordId === tokenHash);
 
-      if (firestoreResult.status === 'FOUND') {
-        record = { ...firestoreResult.record };
-        verificationSource = 'firestore';
+      if (queuedItem?.payload) {
+        record = {
+          ...fromFirestoreMagicLinkDoc(tokenHash, queuedItem.payload, rawToken),
+          syncStatus: 'PENDING_LOCAL',
+          persistedToFirestore: false,
+        };
+        verificationSource = 'offline_queue';
       } else if (firestoreResult.status === 'TIMEOUT') {
-        // Edge Case: Network Timeout — show exact network error message instead of hanging
-        if (localMatch && localIsExpired) {
-          record = { ...localMatch };
-          verificationSource = 'local_cache';
-        } else {
-          return {
-            isValid: false,
-            errorCode: 'NETWORK_TIMEOUT',
-            error: 'Network error. Please check your connection.',
-            canRetry: true,
-          };
-        }
+        return {
+          isValid: false,
+          httpStatus: 503,
+          errorCode: 'NETWORK_TIMEOUT',
+          error: 'Network error. Please check your connection.',
+          canRetry: true,
+        };
       } else if (firestoreResult.status === 'ERROR') {
-        // Edge Case: Firestore read failure — return clear message instead of hanging
-        if (localMatch && localIsExpired) {
-          record = { ...localMatch };
-          verificationSource = 'local_cache';
-        } else {
-          return {
-            isValid: false,
-            errorCode: 'FIRESTORE_READ_ERROR',
-            error: 'Unable to verify link. Please try again.',
-            canRetry: true,
-          };
-        }
+        return {
+          isValid: false,
+          httpStatus: 503,
+          errorCode: 'FIRESTORE_READ_ERROR',
+          error: 'Unable to verify link. Please try again.',
+          canRetry: true,
+        };
       } else {
-        // firestoreResult.status === 'NOT_FOUND'
-        if (localMatch && localIsExpired) {
-          record = { ...localMatch };
-          verificationSource = 'local_cache';
-        } else {
-          return {
-            isValid: false,
-            errorCode: 'NOT_FOUND',
-            error: 'Magic link not found or invalid. Please request a new link from your supervisor.',
-          };
-        }
+        return {
+          isValid: false,
+          httpStatus: 404,
+          errorCode: 'NOT_FOUND',
+          error: 'Magic link not found or invalid. Please request a new link from your supervisor.',
+        };
       }
     }
 
     if (!record) {
       return {
         isValid: false,
+        httpStatus: 404,
         errorCode: 'NOT_FOUND',
         error: 'Magic link not found or invalid. Please request a new link from your supervisor.',
       };
     }
 
-    // Step 3a: Validate revoked status (Edge Case 2 — show exact revocation reason)
+    // Step 2a: Validate revoked status (show exact revocation reason)
     if (record.revoked) {
       const reason = record.revocationReason || 'access revoked by manager';
       return {
         isValid: false,
+        httpStatus: 403,
         errorCode: 'REVOKED',
         revocationReason: reason,
         verificationSource,
@@ -1380,7 +1661,7 @@ export const magicLinkService = {
       };
     }
 
-    // Edge Case: Tenant suspended for non-payment (E17-S4)
+    // Step 2b: Tenant suspended for non-payment (E17-S4)
     try {
       const entitlements = await entitlementService.getTenantEntitlements(record.tenantId);
       if (entitlements && (entitlements as any).isSuspended) {
@@ -1388,6 +1669,7 @@ export const magicLinkService = {
         if (!inDunningWindow) {
           return {
             isValid: false,
+            httpStatus: 403,
             errorCode: 'TENANT_SUSPENDED',
             verificationSource,
             tokenRecord: record,
@@ -1397,18 +1679,94 @@ export const magicLinkService = {
       }
     } catch {}
 
-    // Step 3b: Validate expiresAt (Edge Case 1 — show exact expiry date from Firestore)
+    // Step 2c: Validate expiresAt (show exact expiry date from Firestore)
     const expiry = new Date(record.expiresAt);
     if (!Number.isNaN(expiry.getTime()) && now > expiry) {
       const formattedExpiry = formatExactExpiryDate(record.expiresAt);
       return {
         isValid: false,
+        httpStatus: 403,
         errorCode: 'EXPIRED',
         expiresAt: record.expiresAt,
         verificationSource,
         tokenRecord: record,
         error: `This link expired on ${formattedExpiry}. Magic links remain active for ${record.ttlHours} hours for security. Ask your manager for a new link.`,
       };
+    }
+
+    // Step 3: Scope Enforcement (Story E451-S1)
+    const allowedScopes = normalizeMagicLinkScopes(record.scopes, record.scope);
+    record.scopes = allowedScopes;
+    record.scope = allowedScopes[0];
+
+    // Edge Case: Empty scope array
+    if (allowedScopes.length === 0) {
+      try {
+        await tenantSecurityService.logTenantAccess({
+          tenantId: record.tenantId,
+          userId: 'worker-magic-link',
+          userEmail: `worker-${record.workerId}@magiclink.wfpro`,
+          userRole: 'WORKER',
+          action: 'MAGIC_LINK_EMPTY_SCOPE',
+          resource: `${MAGIC_LINKS_COLLECTION}/${record.tokenHash}`,
+          status: 'DENIED',
+          details: {
+            workerId: record.workerId,
+            workerName: record.workerName,
+            httpStatus: 403,
+            requestedRoute: requestedRoute || null,
+            allowedScopes: [],
+          },
+        });
+      } catch {}
+
+      return {
+        isValid: false,
+        httpStatus: 403,
+        errorCode: 'EMPTY_SCOPE',
+        allowedScopes: [],
+        verificationSource,
+        tokenRecord: record,
+        error: 'This link has no permissions. Please contact your manager.',
+      };
+    }
+
+    // Backend / Route Enforcement: Reject manual URL navigation to unauthorized scopes with 403 Forbidden
+    if (requestedRoute && requestedRoute.trim()) {
+      const normalizedRequested = routeSegmentToMagicLinkScope(requestedRoute);
+      if (!normalizedRequested || !allowedScopes.includes(normalizedRequested)) {
+        const attemptedLabel = normalizedRequested || requestedRoute.trim();
+        try {
+          await tenantSecurityService.logTenantAccess({
+            tenantId: record.tenantId,
+            userId: 'worker-magic-link',
+            userEmail: `worker-${record.workerId}@magiclink.wfpro`,
+            userRole: 'WORKER',
+            action: 'MAGIC_LINK_SCOPE_FORBIDDEN',
+            resource: `${MAGIC_LINKS_COLLECTION}/${record.tokenHash}/${requestedRoute.trim()}`,
+            status: 'DENIED',
+            details: {
+              workerId: record.workerId,
+              workerName: record.workerName,
+              httpStatus: 403,
+              requestedRoute: requestedRoute.trim(),
+              normalizedRequested,
+              allowedScopes,
+            },
+          });
+        } catch {}
+
+        return {
+          isValid: false,
+          httpStatus: 403,
+          errorCode: 'FORBIDDEN_SCOPE',
+          forbiddenScope: attemptedLabel,
+          allowedScopes,
+          verificationSource,
+          tokenRecord: record,
+          error: `403 Forbidden: This magic link does not have permission to access ${attemptedLabel}.`,
+        };
+      }
     }
 
     // Device Fingerprint for rate limiting & link sharing detection (>2 distinct devices in 1h)
@@ -1462,7 +1820,8 @@ export const magicLinkService = {
           details: {
             workerId: record.workerId,
             workerName: record.workerName,
-            scope: record.scope,
+            scopes: allowedScopes,
+            scope: allowedScopes[0],
             distinctDevices: distinctDevices.size,
             recentVisitsCount: recentVisits.length,
             timeWindow: '60 minutes',
@@ -1477,7 +1836,7 @@ export const magicLinkService = {
         await dbService.addNotification({
           tenantId: record.tenantId,
           title: `Security Alert: Shared Link Flagged`,
-          message: `The magic link for ${record.workerName} (${record.scope}) was accessed from ${distinctDevices.size} different devices within 1 hour.`,
+          message: `The magic link for ${record.workerName} (${formatScopesList(allowedScopes)}) was accessed from ${distinctDevices.size} different devices within 1 hour.`,
           type: 'ALERT',
           read: false,
           createdAt: nowIso,
@@ -1489,10 +1848,11 @@ export const magicLinkService = {
     }
 
     // Attestation Outage Fail-Open Evaluation for Low-Risk Actions (Key AC 4)
-    const isAttestationOutageBypass = (record.scope === 'PAYSLIP' || record.scope === 'SCHEDULE') &&
+    const isAttestationOutageBypass =
+      (allowedScopes.includes('PAYSLIP') || allowedScopes.includes('SCHEDULE')) &&
       deviceAttestationService.isOutageSimulated();
 
-    // Hydrate into localStorage cache & persist updated accessLog to Firestore (never hangs portal render)
+    // Update non-permission metadata cache & persist updated accessLog to Firestore (never caches scopes in localStorage)
     upsertStoredToken(record);
     if (isDeviceOnline()) {
       persistTokenDocumentToFirestore(record).catch(() => {
@@ -1504,6 +1864,8 @@ export const magicLinkService = {
 
     return {
       isValid: true,
+      httpStatus: 200,
+      allowedScopes,
       verificationSource,
       tokenRecord: record,
       isFlagged,
@@ -2325,6 +2687,55 @@ export const magicLinkService = {
       return idempotencyCache[clientPunchId];
     }
 
+    // 0.5 Scope Enforcement Guard (Story E451-S1): Verify token has PUNCH scope before recording punch
+    if (params.token) {
+      const { record: tokenRec } = await fetchAuthoritativeToken(params.token);
+      if (tokenRec) {
+        const tokenScopes = normalizeMagicLinkScopes(tokenRec.scopes, tokenRec.scope);
+        if (tokenRec.revoked || new Date() > new Date(tokenRec.expiresAt)) {
+          return {
+            success: false,
+            httpStatus: 403,
+            errorCode: 'TOKEN_EXPIRED',
+            error: 'This magic link is no longer active. Please contact your manager.',
+          };
+        }
+        if (tokenScopes.length === 0) {
+          return {
+            success: false,
+            httpStatus: 403,
+            errorCode: 'EMPTY_SCOPE',
+            error: 'This link has no permissions. Please contact your manager.',
+          };
+        }
+        if (!tokenScopes.includes('PUNCH')) {
+          try {
+            await tenantSecurityService.logTenantAccess({
+              tenantId: params.tenantId,
+              userId: params.workerId,
+              userEmail: `worker-${params.workerId}@magiclink.wfpro`,
+              userRole: 'WORKER',
+              action: 'MAGIC_LINK_SCOPE_FORBIDDEN',
+              resource: `${MAGIC_LINKS_COLLECTION}/${tokenRec.tokenHash}/punch`,
+              status: 'DENIED',
+              details: {
+                workerId: params.workerId,
+                httpStatus: 403,
+                attemptedScope: 'PUNCH',
+                allowedScopes: tokenScopes,
+              },
+            });
+          } catch {}
+          return {
+            success: false,
+            httpStatus: 403,
+            errorCode: 'FORBIDDEN_SCOPE',
+            error: '403 Forbidden: This magic link does not have PUNCH permission.',
+          };
+        }
+      }
+    }
+
     // 1. Check worker existence & active status (Key AC 7)
     const allWorkers = await dbService.getWorkers(params.tenantId).catch(() => []);
     const worker = allWorkers.find(w => w.id === params.workerId);
@@ -2587,7 +2998,10 @@ export const magicLinkService = {
     const tokens = getStoredTokens();
     const renewedPunchTokens: WorkerAccessToken[] = [];
     tokens.forEach(t => {
-      if (t.workerId === params.workerId && (t.scope as string).toUpperCase() === 'PUNCH' && !t.revoked) {
+      const hasPunchScope =
+        (Array.isArray(t.scopes) && t.scopes.includes('PUNCH')) ||
+        (typeof t.scope === 'string' && t.scope.toUpperCase() === 'PUNCH');
+      if (t.workerId === params.workerId && hasPunchScope && !t.revoked) {
         t.expiresAt = new Date(Date.now() + 7 * 86400 * 1000).toISOString(); // 7-day rolling extension
         t.lastUsedAt = serverTimestamp;
         t.updatedAt = serverTimestamp;

@@ -59,46 +59,85 @@ import {
 } from './services/rbacService';
 
 /**
- * Extracts a worker magic link token from any supported URL shape:
- * - Custom domain / SPA path: /w/:token (including bare /w or /w/ for graceful error UI)
- * - Query param fallback:     ?w=:token or ?token=:token
- * - Hash fallback:            #/w/:token
+ * Extracts a worker magic link token and optional requested sub-route from any supported URL shape:
+ * - Custom domain / SPA path: /w/:token or /w/:token/:section (e.g. /w/wft_xxx/payslip)
+ * - Query param fallback:     ?w=:token&tab=:section or ?token=:token&route=:section
+ * - Hash fallback:            #/w/:token or #/w/:token/:section
  */
 function extractMagicLinkRoute(
   pathname: string,
   search: string,
   hash: string
-): { isMagicRoute: boolean; token: string | null } {
+): { isMagicRoute: boolean; token: string | null; requestedRoute: string | null } {
   const params = new URLSearchParams(search);
+  const rawQueryRoute = (params.get('tab') || params.get('route') || params.get('scope') || '').trim();
+  const queryRoute = rawQueryRoute || null;
+
   const qToken = params.get('w') || params.get('token');
   if (qToken && qToken.trim()) {
-    return { isMagicRoute: true, token: qToken.trim() };
+    return { isMagicRoute: true, token: qToken.trim(), requestedRoute: queryRoute };
   }
 
-  const pathMatch = pathname.match(/^\/w\/([^/?#]+)\/?$/i);
+  const pathMatch = pathname.match(/^\/w\/([^/?#]+)(?:\/([^?#]+?))?\/?$/i);
   if (pathMatch && pathMatch[1]) {
+    let decodedToken = pathMatch[1];
     try {
-      return { isMagicRoute: true, token: decodeURIComponent(pathMatch[1]) };
-    } catch {
-      return { isMagicRoute: true, token: pathMatch[1] };
+      decodedToken = decodeURIComponent(pathMatch[1]);
+    } catch {}
+    let decodedSubRoute: string | null = null;
+    if (pathMatch[2]) {
+      const firstSegment = pathMatch[2].split('/')[0]?.trim() || '';
+      if (firstSegment) {
+        try {
+          decodedSubRoute = decodeURIComponent(firstSegment);
+        } catch {
+          decodedSubRoute = firstSegment;
+        }
+      }
     }
+    return {
+      isMagicRoute: true,
+      token: decodedToken,
+      requestedRoute: decodedSubRoute || queryRoute,
+    };
   }
 
   // Handle truncated/empty /w or /w/ paths gracefully instead of falling through to Login
   if (/^\/w\/?$/i.test(pathname)) {
-    return { isMagicRoute: true, token: '' };
+    return { isMagicRoute: true, token: '', requestedRoute: queryRoute };
   }
 
-  const hashMatch = hash.match(/#\/?w\/([^/?#]+)/i);
+  const hashClean = hash.split('?')[0] || '';
+  const hashQueryString = hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : '';
+  const hashParams = new URLSearchParams(hashQueryString);
+  const hashQueryRoute =
+    (hashParams.get('tab') || hashParams.get('route') || hashParams.get('scope') || '').trim() || null;
+
+  const hashMatch = hashClean.match(/#\/?w\/([^/?#]+)(?:\/([^?#]+?))?\/?$/i);
   if (hashMatch && hashMatch[1]) {
+    let decodedToken = hashMatch[1];
     try {
-      return { isMagicRoute: true, token: decodeURIComponent(hashMatch[1]) };
-    } catch {
-      return { isMagicRoute: true, token: hashMatch[1] };
+      decodedToken = decodeURIComponent(hashMatch[1]);
+    } catch {}
+    let decodedSubRoute: string | null = null;
+    if (hashMatch[2]) {
+      const firstSegment = hashMatch[2].split('/')[0]?.trim() || '';
+      if (firstSegment) {
+        try {
+          decodedSubRoute = decodeURIComponent(firstSegment);
+        } catch {
+          decodedSubRoute = firstSegment;
+        }
+      }
     }
+    return {
+      isMagicRoute: true,
+      token: decodedToken,
+      requestedRoute: decodedSubRoute || hashQueryRoute || queryRoute,
+    };
   }
 
-  return { isMagicRoute: false, token: null };
+  return { isMagicRoute: false, token: null, requestedRoute: null };
 }
 
 const RootNavigatorInner: React.FC = () => {
@@ -271,13 +310,14 @@ const RootNavigatorInner: React.FC = () => {
 
     return (
       <ErrorBoundary
-        resetKey={magicToken ?? 'empty-magic-token'}
+        resetKey={`${magicToken ?? 'empty-magic-token'}::${magicRoute.requestedRoute ?? ''}`}
         title="Link Inactive or Expired"
         description="Something went wrong while opening this magic link. Please tap Retry or contact your manager for a new link."
         onExitToLogin={handleExitMagicLink}
       >
         <WorkerMagicLinkPortalView
           token={magicToken || ''}
+          requestedRoute={magicRoute.requestedRoute}
           onExitToLogin={handleExitMagicLink}
         />
       </ErrorBoundary>

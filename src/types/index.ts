@@ -1705,7 +1705,15 @@ export interface InboxAuditEntry {
 // MANAGER-INITIATED MAGIC LINK (SCOPED TOKENS)
 // ==========================================
 
-export type MagicLinkScope = 'PAYSLIP' | 'SCHEDULE' | 'ATTENDANCE_SUMMARY' | 'PUNCH' | 'punch' | 'SALARY_RESTRUCTURE' | 'POSH_COMPLAINT';
+export type PrimaryMagicLinkScope = 'PAYSLIP' | 'ATTENDANCE' | 'SCHEDULE' | 'PUNCH';
+export type CanonicalMagicLinkScope =
+  | PrimaryMagicLinkScope
+  | 'SALARY_RESTRUCTURE'
+  | 'POSH_COMPLAINT';
+export type MagicLinkScope =
+  | CanonicalMagicLinkScope
+  | 'ATTENDANCE_SUMMARY'
+  | 'punch';
 export type MagicLinkChannel = 'WHATSAPP' | 'SMS' | 'COPY_LINK';
 
 export interface DeviceAccessEntry {
@@ -1741,7 +1749,10 @@ export interface WorkerAccessToken {
   workerId: string;
   workerName: string;
   workerPhone?: string;
-  scope: MagicLinkScope;
+  /** Authoritative list of scopes granted to this magic link (persisted in Firestore) */
+  scopes: CanonicalMagicLinkScope[];
+  /** Legacy primary scope field kept for backward compatibility */
+  scope?: MagicLinkScope;
   channel: MagicLinkChannel;
   issuedBy: string;
   issuedAt: string;
@@ -1842,6 +1853,7 @@ export interface FieldPunchPayload {
 
 export interface BoundDevicePunchResult {
   success: boolean;
+  httpStatus?: number;
   error?: string;
   errorCode?: 
     | 'WORKER_INACTIVE' 
@@ -1855,7 +1867,10 @@ export interface BoundDevicePunchResult {
     | 'DEVICE_INTEGRITY_FAILED'
     | 'EMULATOR_DETECTED'
     | 'ATTESTATION_OUTAGE_BLOCKED'
-    | 'UNVERIFIED_DEVICE_REQUIRES_OVERRIDE';
+    | 'UNVERIFIED_DEVICE_REQUIRES_OVERRIDE'
+    | 'FORBIDDEN_SCOPE'
+    | 'EMPTY_SCOPE'
+    | 'TOKEN_EXPIRED';
   record?: AttendanceRecord;
   punchType?: 'IN' | 'OUT';
   punchTime?: string;

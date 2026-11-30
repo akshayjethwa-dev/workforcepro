@@ -1,15 +1,30 @@
 // src/components/WorkerMagicLinkPortalView.tsx
 import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { 
   ShieldCheck, Download, Calendar, Clock, AlertTriangle, 
   CheckCircle2, XCircle, ChevronRight, User, Building, 
   MapPin, Phone, IndianRupee, Printer, Smartphone, X, 
-  Info, AlertCircle, RefreshCw, Lock, Send
+  Info, AlertCircle, RefreshCw, Lock, Send, ShieldAlert
 } from 'lucide-react';
-import { WorkerAccessToken, Worker, MonthlyPayroll, AttendanceRecord, ShiftConfig, OrgSettings, FnfSettlementRecord } from '../types/index';
-import { magicLinkService, MagicLinkVerificationErrorCode } from '../services/magicLinkService';
+import {
+  WorkerAccessToken,
+  CanonicalMagicLinkScope,
+  Worker,
+  MonthlyPayroll,
+  AttendanceRecord,
+  OrgSettings,
+  FnfSettlementRecord,
+} from '../types/index';
+import {
+  magicLinkService,
+  MagicLinkVerificationErrorCode,
+  normalizeMagicLinkScopes,
+  routeSegmentToMagicLinkScope,
+  MAGIC_LINK_SCOPE_META,
+  formatScopesList,
+} from '../services/magicLinkService';
 import { dbService } from '../services/db';
-import { scheduleValidationService } from '../services/scheduleValidationService';
 import { ctcSimulatorService } from '../services/ctcSimulatorService';
 import { evaluateFnfDeadline, getSyncFnfSettlementForWorker, getSyncOffCycleFnfPayrolls } from '../services/fnfService';
 import { DeviceBoundPunchView } from './DeviceBoundPunchView';
@@ -18,13 +33,18 @@ import { WorkerExpenseQuickPanel } from './WorkerExpenseQuickPanel';
 
 interface Props {
   token: string;
+  requestedRoute?: string | null;
   onExitToLogin?: () => void;
 }
 
-export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogin }) => {
+export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRoute, onExitToLogin }) => {
+  const navigate = useNavigate();
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<MagicLinkVerificationErrorCode | null>(null);
+  const [errorHttpStatus, setErrorHttpStatus] = useState<number | null>(null);
+  const [errorForbiddenScope, setErrorForbiddenScope] = useState<string | null>(null);
+  const [errorAllowedScopes, setErrorAllowedScopes] = useState<CanonicalMagicLinkScope[]>([]);
   const [errorRevocationReason, setErrorRevocationReason] = useState<string | null>(null);
   const [errorExpiresAt, setErrorExpiresAt] = useState<string | null>(null);
   const [errorTokenMeta, setErrorTokenMeta] = useState<WorkerAccessToken | null>(null);
@@ -43,7 +63,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
     primaryColor: '#2563eb'
   });
 
-  const [activeTab, setActiveTab] = useState<'PAYSLIP' | 'SCHEDULE' | 'ATTENDANCE_SUMMARY' | 'PUNCH' | 'SALARY_RESTRUCTURE' | 'POSH_COMPLAINT'>('PAYSLIP');
+  const [activeTab, setActiveTab] = useState<CanonicalMagicLinkScope | null>(null);
   const [consentDecision, setConsentDecision] = useState<'SENT_WHATSAPP' | 'ACKNOWLEDGED' | 'DISPUTED' | undefined>(undefined);
   const [consentRespondedAt, setConsentRespondedAt] = useState<string | undefined>(undefined);
   const [workerNote, setWorkerNote] = useState<string>('');
@@ -59,7 +79,13 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
   const payslipRef = useRef<HTMLDivElement>(null);
   const activeAttemptIdRef = useRef<number>(0);
 
-  // Real-time lifecycle polling (within 60s of manager revocation - Edge Case 1)
+  // Authoritative scopes for this verified link (never cached in localStorage)
+  const allowedScopes = React.useMemo<CanonicalMagicLinkScope[]>(() => {
+    if (!tokenRecord) return [];
+    return normalizeMagicLinkScopes(tokenRecord.scopes, tokenRecord.scope);
+  }, [tokenRecord]);
+
+  // Real-time lifecycle & live scope polling (within 10s of manager revocation or scope edit)
   useEffect(() => {
     if (!token || error) return;
     const interval = setInterval(async () => {
@@ -69,8 +95,41 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         st.errorCode !== 'FIRESTORE_READ_ERROR' &&
         st.errorCode !== 'NETWORK_TIMEOUT'
       ) {
+        if (st.errorCode === 'EMPTY_SCOPE') {
+          setError('This link has no permissions. Please contact your manager.');
+          setErrorCode('EMPTY_SCOPE');
+          setErrorHttpStatus(403);
+          setErrorAllowedScopes([]);
+          setTokenRecord(null);
+          setPayroll(null);
+          setAttendance([]);
+          return;
+        }
         setRevokedOverlayMessage(st.error || 'This link has expired. Contact your manager.');
         setIsRevokedGracefully(true);
+        return;
+      }
+
+      if (st.active && st.tokenRecord && Array.isArray(st.scopes)) {
+        const nextScopes = st.scopes;
+        setTokenRecord((prev) => {
+          if (!prev) return st.tokenRecord || prev;
+          const prevScopes = normalizeMagicLinkScopes(prev.scopes, prev.scope);
+          const changed =
+            prevScopes.length !== nextScopes.length ||
+            prevScopes.some((s, idx) => s !== nextScopes[idx]);
+          return changed ? { ...prev, scopes: nextScopes, scope: nextScopes[0] } : prev;
+        });
+
+        if (!nextScopes.includes('PAYSLIP')) {
+          setPayroll(null);
+          setFnfRecord(null);
+          setOffCycleFnfPayrolls([]);
+        }
+        if (!nextScopes.includes('ATTENDANCE') && !nextScopes.includes('PAYSLIP')) {
+          setAttendance([]);
+        }
+        setActiveTab((curr) => (curr && nextScopes.includes(curr) ? curr : nextScopes[0] || null));
       }
     }, 10000); // 10s polling interval
 
@@ -83,10 +142,10 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
     // 10-second loading timeout safeguard: never leave user on an infinite spinner or blank screen
     const timeoutId = setTimeout(() => {
       if (activeAttemptIdRef.current !== attemptId) return;
-      // Invalidate the stalled in-flight attempt so late responses cannot overwrite the timeout UI
       activeAttemptIdRef.current += 1;
       setError('Network error. Please check your connection.');
       setErrorCode('NETWORK_TIMEOUT');
+      setErrorHttpStatus(503);
       setCanRetryVerify(true);
       setTokenRecord(null);
       setLoading(false);
@@ -96,19 +155,33 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
       setLoading(true);
       setError(null);
       setErrorCode(null);
+      setErrorHttpStatus(null);
+      setErrorForbiddenScope(null);
+      setErrorAllowedScopes([]);
       setErrorRevocationReason(null);
       setErrorExpiresAt(null);
       setErrorTokenMeta(null);
       setCanRetryVerify(false);
+      setPayroll(null);
+      setFnfRecord(null);
+      setOffCycleFnfPayrolls([]);
+      setAttendance([]);
 
       try {
-        // 1. Verify token (localStorage first, Firestore magicLinks/{tokenHash} fallback) & track device access
-        const verification = await magicLinkService.verifyAndTrackAccess(token);
+        // 1. Verify token directly against Firestore (no localStorage scope caching) & enforce requested route
+        const verification = await magicLinkService.verifyAndTrackAccess(
+          token,
+          undefined,
+          requestedRoute
+        );
         if (activeAttemptIdRef.current !== attemptId) return;
 
         if (!verification.isValid || !verification.tokenRecord) {
           setError(verification.error || 'Invalid or expired magic link.');
           setErrorCode(verification.errorCode || null);
+          setErrorHttpStatus(verification.httpStatus || null);
+          setErrorForbiddenScope(verification.forbiddenScope || null);
+          setErrorAllowedScopes(verification.allowedScopes || []);
           setErrorRevocationReason(verification.revocationReason || null);
           setErrorExpiresAt(verification.expiresAt || null);
           setErrorTokenMeta(verification.tokenRecord || null);
@@ -119,19 +192,31 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         }
 
         const tRecord = verification.tokenRecord;
+        const verifiedScopes = verification.allowedScopes || normalizeMagicLinkScopes(tRecord.scopes, tRecord.scope);
+
+        if (verifiedScopes.length === 0) {
+          setError('This link has no permissions. Please contact your manager.');
+          setErrorCode('EMPTY_SCOPE');
+          setErrorHttpStatus(403);
+          setErrorAllowedScopes([]);
+          setErrorTokenMeta(tRecord);
+          setTokenRecord(null);
+          setLoading(false);
+          return;
+        }
+
         if (activeAttemptIdRef.current !== attemptId) return;
-        setTokenRecord(tRecord);
+        setTokenRecord({ ...tRecord, scopes: verifiedScopes, scope: verifiedScopes[0] });
         setIsFlaggedMultiDevice(verification.isFlagged || false);
-        const upperScope = (tRecord.scope as string).toUpperCase();
-        const normalizedScope =
-          upperScope === 'PUNCH'
-            ? 'PUNCH'
-            : upperScope === 'SALARY_RESTRUCTURE'
-            ? 'SALARY_RESTRUCTURE'
-            : upperScope === 'POSH_COMPLAINT'
-            ? 'POSH_COMPLAINT'
-            : (tRecord.scope as 'PAYSLIP' | 'SCHEDULE' | 'ATTENDANCE_SUMMARY');
-        setActiveTab(normalizedScope);
+
+        // Select requested permitted tab or first permitted scope
+        const normalizedReq = routeSegmentToMagicLinkScope(requestedRoute);
+        const initialTab =
+          normalizedReq && verifiedScopes.includes(normalizedReq)
+            ? normalizedReq
+            : verifiedScopes[0];
+        setActiveTab(initialTab);
+
         if (tRecord.restructureSummary) {
           setConsentDecision(tRecord.restructureSummary.consentStatus);
           setConsentRespondedAt(tRecord.restructureSummary.respondedAt);
@@ -143,11 +228,14 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         // 2. Load worker details (safe fallback to hydrated tokenRecord if workers collection unreachable)
         const allWorkers = await dbService.getWorkers(tRecord.tenantId).catch(() => [] as Worker[]);
         if (activeAttemptIdRef.current !== attemptId) return;
-        setTenantWorkers(allWorkers);
+        if (verifiedScopes.includes('POSH_COMPLAINT')) {
+          setTenantWorkers(allWorkers);
+        } else {
+          setTenantWorkers([]);
+        }
         const matchedWorker = allWorkers.find(w => w.id === tRecord.workerId);
         
         if (!matchedWorker) {
-          // Fallback minimal worker representation from token record
           setWorker({
             id: tRecord.workerId,
             tenantId: tRecord.tenantId,
@@ -193,85 +281,88 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         if (activeAttemptIdRef.current !== attemptId) return;
         setOrgSettings(settings);
 
-        // 5. Load Scope Specific Data
+        // 5. Strict Scope-Gated Data Loading (Zero over-fetching of restricted sensitive data)
         const month = tRecord.targetMonth || new Date().toISOString().slice(0, 7);
-        
-        // Load attendance history for this worker
-        const attHistory = await dbService.getAttendanceHistory(tRecord.tenantId).catch(() => []);
-        if (activeAttemptIdRef.current !== attemptId) return;
-        const workerAtt = attHistory.filter(a => a.workerId === tRecord.workerId && a.date.startsWith(month));
-        setAttendance(workerAtt);
+        const canAccessPayslip = verifiedScopes.includes('PAYSLIP');
+        const canAccessAttendance = verifiedScopes.includes('ATTENDANCE');
 
-        // Load FnF settlement & off-cycle FnF payslips if worker has exited
-        const workerFnf = getSyncFnfSettlementForWorker(tRecord.tenantId, tRecord.workerId);
-        setFnfRecord(workerFnf);
-        const workerOffCyclePayrolls = getSyncOffCycleFnfPayrolls(tRecord.tenantId).filter(
-          (p) => p.workerId === tRecord.workerId
-        );
-        setOffCycleFnfPayrolls(workerOffCyclePayrolls);
-
-        // Load payroll record
-        const payrolls = await dbService.getPayrollsByMonth(tRecord.tenantId, month).catch(() => []);
-        if (activeAttemptIdRef.current !== attemptId) return;
-        const workerPayroll = payrolls.find(p => p.workerId === tRecord.workerId);
-        
-        if (workerOffCyclePayrolls.length > 0 && !workerPayroll) {
-          setPayroll(workerOffCyclePayrolls[0]);
-        } else if (workerPayroll) {
-          setPayroll(workerPayroll);
-        } else if (matchedWorker) {
-          // Generate a provisional payroll preview if not formally run yet
-          const dailyRate = matchedWorker.wageConfig.type === 'DAILY' ? matchedWorker.wageConfig.amount : Math.round(matchedWorker.wageConfig.amount / 26);
-          const presentDays = workerAtt.filter(a => a.status === 'PRESENT').length || 22;
-          const halfDays = workerAtt.filter(a => a.status === 'HALF_DAY').length || 1;
-          const overtimeHours = workerAtt.reduce((sum, a) => sum + (a.hours?.overtime || 0), 0) || 6;
-          const basic = (presentDays + halfDays * 0.5) * dailyRate;
-          const otRate = matchedWorker.wageConfig.overtimeRatePerHour || 100;
-          const overtimePay = Math.round(overtimeHours * otRate);
-          const gross = basic + overtimePay;
-          const advancesDeduction = 1000;
-          const netPay = Math.max(0, gross - advancesDeduction);
-
-          setPayroll({
-            id: `provisional-${matchedWorker.id}-${month}`,
-            tenantId: tRecord.tenantId,
-            workerId: matchedWorker.id,
-            workerName: matchedWorker.name,
-            workerDesignation: matchedWorker.designation,
-            workerDepartment: matchedWorker.department,
-            month,
-            attendanceSummary: {
-              totalDays: 30,
-              presentDays,
-              absentDays: 2,
-              halfDays,
-              weeklyOffs: 4,
-              publicHolidays: 1,
-              holidayWorkedDays: 0,
-              payableDays: presentDays + halfDays * 0.5 + 4 + 1,
-              totalRegularHours: (presentDays + halfDays * 0.5) * 8,
-              totalOvertimeHours: overtimeHours,
-              paidLeaves: 0,
-              unpaidLeaves: 2
-            },
-            earnings: {
-              basic,
-              overtime: overtimePay,
-              allowances: { travel: 500, food: 500, other: 0 },
-              gross: gross + 1000
-            },
-            deductions: {
-              advances: advancesDeduction,
-              processingFee: 0,
-              canteen: 0,
-              total: advancesDeduction,
-              details: [{ description: 'Kharchi / Advance deduction', amount: advancesDeduction }]
-            },
-            netPayable: netPay + 1000,
-            status: 'DRAFT' // Marked as draft to show PROVISIONAL watermark
-          });
+        let workerAtt: AttendanceRecord[] = [];
+        if (canAccessAttendance || canAccessPayslip) {
+          const attHistory = await dbService.getAttendanceHistory(tRecord.tenantId).catch(() => []);
+          if (activeAttemptIdRef.current !== attemptId) return;
+          workerAtt = attHistory.filter(a => a.workerId === tRecord.workerId && a.date.startsWith(month));
+          setAttendance(workerAtt);
         }
 
+        // Only load sensitive salary / payroll / FnF data if PAYSLIP is explicitly in allowedScopes
+        if (canAccessPayslip) {
+          const workerFnf = getSyncFnfSettlementForWorker(tRecord.tenantId, tRecord.workerId);
+          setFnfRecord(workerFnf);
+          const workerOffCyclePayrolls = getSyncOffCycleFnfPayrolls(tRecord.tenantId).filter(
+            (p) => p.workerId === tRecord.workerId
+          );
+          setOffCycleFnfPayrolls(workerOffCyclePayrolls);
+
+          const payrolls = await dbService.getPayrollsByMonth(tRecord.tenantId, month).catch(() => []);
+          if (activeAttemptIdRef.current !== attemptId) return;
+          const workerPayroll = payrolls.find(p => p.workerId === tRecord.workerId);
+
+          if (workerOffCyclePayrolls.length > 0 && !workerPayroll) {
+            setPayroll(workerOffCyclePayrolls[0]);
+          } else if (workerPayroll) {
+            setPayroll(workerPayroll);
+          } else if (matchedWorker) {
+            const dailyRate = matchedWorker.wageConfig.type === 'DAILY' ? matchedWorker.wageConfig.amount : Math.round(matchedWorker.wageConfig.amount / 26);
+            const presentDays = workerAtt.filter(a => a.status === 'PRESENT').length || 22;
+            const halfDays = workerAtt.filter(a => a.status === 'HALF_DAY').length || 1;
+            const overtimeHours = workerAtt.reduce((sum, a) => sum + (a.hours?.overtime || 0), 0) || 6;
+            const basic = (presentDays + halfDays * 0.5) * dailyRate;
+            const otRate = matchedWorker.wageConfig.overtimeRatePerHour || 100;
+            const overtimePay = Math.round(overtimeHours * otRate);
+            const gross = basic + overtimePay;
+            const advancesDeduction = 1000;
+            const netPay = Math.max(0, gross - advancesDeduction);
+
+            setPayroll({
+              id: `provisional-${matchedWorker.id}-${month}`,
+              tenantId: tRecord.tenantId,
+              workerId: matchedWorker.id,
+              workerName: matchedWorker.name,
+              workerDesignation: matchedWorker.designation,
+              workerDepartment: matchedWorker.department,
+              month,
+              attendanceSummary: {
+                totalDays: 30,
+                presentDays,
+                absentDays: 2,
+                halfDays,
+                weeklyOffs: 4,
+                publicHolidays: 1,
+                holidayWorkedDays: 0,
+                payableDays: presentDays + halfDays * 0.5 + 4 + 1,
+                totalRegularHours: (presentDays + halfDays * 0.5) * 8,
+                totalOvertimeHours: overtimeHours,
+                paidLeaves: 0,
+                unpaidLeaves: 2
+              },
+              earnings: {
+                basic,
+                overtime: overtimePay,
+                allowances: { travel: 500, food: 500, other: 0 },
+                gross: gross + 1000
+              },
+              deductions: {
+                advances: advancesDeduction,
+                processingFee: 0,
+                canteen: 0,
+                total: advancesDeduction,
+                details: [{ description: 'Kharchi / Advance deduction', amount: advancesDeduction }]
+              },
+              netPayable: netPay + 1000,
+              status: 'DRAFT'
+            });
+          }
+        }
       } catch (err: any) {
         if (activeAttemptIdRef.current !== attemptId) return;
         console.error('Portal load failed:', err);
@@ -299,7 +390,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
       clearTimeout(timeoutId);
       activeAttemptIdRef.current += 1;
     };
-  }, [token, retryCount]);
+  }, [token, requestedRoute, retryCount]);
 
   // Download / Print handler (Edge Case 1: verifies token active before proceeding)
   const handlePrint = async () => {
@@ -373,18 +464,31 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
     }
   };
 
-  // Render Error / Inactive / Expired / Revoked / Network Timeout View (never a blank screen)
-  if (error || !tokenRecord) {
+  // Render Error / Inactive / Expired / Revoked / 403 Forbidden / Empty Scope / Network Timeout View
+  if (error || !tokenRecord || allowedScopes.length === 0) {
     const isNetworkTimeout = errorCode === 'NETWORK_TIMEOUT';
     const isReadFailure = isNetworkTimeout || errorCode === 'FIRESTORE_READ_ERROR' || canRetryVerify;
     const isRevokedError = errorCode === 'REVOKED';
     const isExpiredError = errorCode === 'EXPIRED';
+    const isEmptyScopeError = errorCode === 'EMPTY_SCOPE' || (!error && tokenRecord && allowedScopes.length === 0);
+    const isForbiddenScopeError = errorCode === 'FORBIDDEN_SCOPE';
 
-    const errorHeading = isNetworkTimeout
+    const errorHeading = isEmptyScopeError
+      ? 'No Permissions Assigned'
+      : isForbiddenScopeError
+      ? '403 Forbidden — Access Restricted'
+      : isNetworkTimeout
       ? 'Connection Timed Out'
       : isReadFailure
       ? 'Unable to Verify Link'
       : 'Link Inactive or Expired';
+
+    const displayMessage = isEmptyScopeError
+      ? 'This link has no permissions. Please contact your manager.'
+      : error ||
+        (isNetworkTimeout
+          ? 'Network error. Please check your connection.'
+          : 'This magic link has expired or reached its maximum validity window.');
 
     const formattedExactErrorExpiry = errorExpiresAt
       ? new Date(errorExpiresAt).toLocaleString('en-IN', {
@@ -407,15 +511,42 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
                 : 'bg-rose-50 text-rose-600 border-rose-100'
             }`}
           >
-            {isReadFailure ? <AlertTriangle size={28} /> : <Lock size={28} />}
+            {isForbiddenScopeError ? (
+              <ShieldAlert size={28} />
+            ) : isReadFailure ? (
+              <AlertTriangle size={28} />
+            ) : (
+              <Lock size={28} />
+            )}
           </div>
+
+          {(isForbiddenScopeError || isEmptyScopeError) && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-100 text-rose-800 font-mono text-[11px] font-bold mb-2">
+              <span>HTTP {errorHttpStatus || 403} FORBIDDEN</span>
+            </div>
+          )}
+
           <h2 className="text-lg sm:text-xl font-bold text-slate-900">{errorHeading}</h2>
           <p className="text-xs sm:text-sm text-slate-600 mt-2 leading-relaxed">
-            {error ||
-              (isNetworkTimeout
-                ? 'Network error. Please check your connection.'
-                : 'This magic link has expired or reached its maximum validity window.')}
+            {displayMessage}
           </p>
+
+          {isForbiddenScopeError && (
+            <div className="mt-4 p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-950 text-left space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-rose-800">Blocked Resource:</span>
+                <span className="font-mono font-bold text-rose-950 uppercase">
+                  {errorForbiddenScope || requestedRoute || 'RESTRICTED'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-rose-200/70">
+                <span className="font-semibold text-rose-800">Permitted Scopes:</span>
+                <span className="font-mono font-bold text-slate-800">
+                  {formatScopesList(errorAllowedScopes)}
+                </span>
+              </div>
+            </div>
+          )}
 
           {isExpiredError && formattedExactErrorExpiry && (
             <div className="mt-4 p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-center justify-between gap-2 text-left">
@@ -434,11 +565,29 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
           <div className="mt-5 p-3.5 bg-slate-50 rounded-2xl border border-slate-200/80 text-xs text-slate-500 text-left space-y-1">
             <p className="font-semibold text-slate-700">Security Notice:</p>
             <p>
-              {isReadFailure
+              {isForbiddenScopeError
+                ? 'This magic link enforces strict least-privilege scope checks on both UI and API layers. Unauthorized URL routes are automatically blocked and audited.'
+                : isEmptyScopeError
+                ? 'Your manager has not enabled any feature scopes on this link yet. Please contact your manager to grant access.'
+                : isReadFailure
                 ? 'Verification took longer than expected or could not reach the server. Check your internet connection and tap Retry.'
                 : 'Magic links are time-limited and revocable to protect worker earnings and punch data.'}
             </p>
           </div>
+
+          {/* Return to allowed portal sections when blocked by 403 Forbidden route */}
+          {isForbiddenScopeError && token && errorAllowedScopes.length > 0 && (
+            <div className="mt-4">
+              <button
+                type="button"
+                onClick={() => navigate(`/w/${encodeURIComponent(token)}`, { replace: true })}
+                className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-bold text-xs shadow-md shadow-blue-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <ShieldCheck size={15} />
+                <span>Open Permitted Sections ({formatScopesList(errorAllowedScopes)})</span>
+              </button>
+            </div>
+          )}
 
           {/* Retry button on timeout or Firestore read failure */}
           {isReadFailure && (
@@ -454,8 +603,8 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
             </div>
           )}
 
-          {/* ONE-TAP MANAGER RENEWAL NOTIFICATION (KEY AC 7) */}
-          {!isReadFailure && (
+          {/* ONE-TAP MANAGER RENEWAL NOTIFICATION */}
+          {!isReadFailure && !isForbiddenScopeError && (
             <div className="mt-4">
               {renewalSent ? (
                 <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold rounded-2xl flex items-center justify-center gap-2">
@@ -470,7 +619,9 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
                   className="w-full py-3 px-4 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-bold text-xs shadow-md shadow-blue-500/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
                 >
                   {sendingRenewal ? <RefreshCw size={14} className="animate-spin" /> : <Send size={14} />}
-                  <span>Ask your manager for a new one</span>
+                  <span>
+                    {isEmptyScopeError ? 'Notify Manager to Update Permissions' : 'Ask your manager for a new one'}
+                  </span>
                 </button>
               )}
             </div>
@@ -478,6 +629,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
 
           {onExitToLogin && (
             <button
+              type="button"
               onClick={onExitToLogin}
               className="mt-3 w-full py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-semibold text-xs transition-colors cursor-pointer"
             >
@@ -489,43 +641,8 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
     );
   }
 
-  // Dedicated One-Tap Mobile Punch Identity View (Key AC 1 & Flow)
-  if (((tokenRecord.scope as string).toUpperCase() === 'PUNCH') && worker) {
-    return (
-      <div className="min-h-screen bg-slate-100 flex flex-col justify-center">
-        {isRevokedGracefully && (
-          <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-sm w-full text-center shadow-2xl border border-slate-100 animate-in fade-in zoom-in-95">
-              <div className="w-16 h-16 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto mb-4 border border-rose-100 shadow-sm">
-                <Lock size={28} />
-              </div>
-              <h3 className="text-base sm:text-lg font-bold text-slate-900">Link No Longer Active</h3>
-              <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                {revokedOverlayMessage}
-              </p>
-              <div className="mt-5 p-3 rounded-xl bg-slate-50 text-[11px] text-slate-500 font-mono">
-                Status: ACCESS_REVOKED
-              </div>
-            </div>
-          </div>
-        )}
-        <div className="max-w-md mx-auto w-full px-3 pt-3">
-          <WorkerExpenseQuickPanel
-            tenantId={tokenRecord.tenantId}
-            worker={worker}
-            orgSettings={orgSettings}
-            compact
-          />
-        </div>
-        <DeviceBoundPunchView
-          tokenRecord={tokenRecord}
-          worker={worker}
-          tenantBranding={tenantBranding}
-          onExit={onExitToLogin}
-        />
-      </div>
-    );
-  }
+  const effectiveActiveTab: CanonicalMagicLinkScope =
+    activeTab && allowedScopes.includes(activeTab) ? activeTab : allowedScopes[0];
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-clip bg-slate-100/70 text-slate-900 flex flex-col font-sans pb-12 print:bg-white print:p-0">
@@ -628,17 +745,24 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
                   ID: {worker?.id.replace('worker-', '#')}
                 </span>
               </h2>
-              <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5">
+              <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5 flex-wrap">
                 <span>{worker?.designation || 'Staff'}</span>
                 <span>•</span>
                 <span>{worker?.department || 'Factory Ops'}</span>
-                <span>•</span>
-                <span className="font-mono">{worker?.wageConfig.type === 'MONTHLY' ? 'Monthly Salary' : 'Daily Wage'}</span>
+                {allowedScopes.includes('PAYSLIP') && (
+                  <>
+                    <span>•</span>
+                    <span className="font-mono">{worker?.wageConfig.type === 'MONTHLY' ? 'Monthly Salary' : 'Daily Wage'}</span>
+                  </>
+                )}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 self-start sm:self-auto text-xs font-mono text-slate-600">
+          <div className="flex items-center gap-2 self-start sm:self-auto text-xs font-mono text-slate-600 flex-wrap">
+            <span className="px-2.5 py-1 rounded-xl bg-blue-50 text-blue-700 border border-blue-200 font-semibold text-[11px]">
+              Scope: {formatScopesList(allowedScopes)}
+            </span>
             <span className="px-2.5 py-1 rounded-xl bg-slate-50 border border-slate-200">
               Period: <strong className="text-slate-900 font-bold">{formattedMonth}</strong>
             </span>
@@ -661,8 +785,8 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         </div>
       )}
 
-      {/* PROMINENT ONE-TAP EXPENSE CLAIM CTA ON WORKER PORTAL HOME */}
-      {worker && tokenRecord && (
+      {/* ONE-TAP EXPENSE CLAIM CTA — ONLY SHOWN WHEN PAYSLIP SCOPE IS PERMITTED */}
+      {worker && tokenRecord && allowedScopes.includes('PAYSLIP') && (
         <div className="max-w-3xl mx-auto px-4 mt-4 w-full print:hidden">
           <WorkerExpenseQuickPanel
             tenantId={tokenRecord.tenantId}
@@ -672,62 +796,89 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         </div>
       )}
 
-      {/* SCOPE TABS */}
+      {/* DYNAMIC SCOPE TABS — ONLY PERMITTED SCOPES ARE RENDERED IN THE DOM */}
       <div className="max-w-3xl mx-auto px-4 mt-4 w-full print:hidden">
-        <div className="bg-slate-200/80 p-1 rounded-2xl flex gap-1">
-          <button
-            onClick={() => setActiveTab('PAYSLIP')}
-            className={`flex-1 py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all ${
-              activeTab === 'PAYSLIP'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <IndianRupee size={13} />
-            <span>Payslip</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('SCHEDULE')}
-            className={`flex-1 py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all ${
-              activeTab === 'SCHEDULE'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Calendar size={13} />
-            <span>Duty Schedule</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('ATTENDANCE_SUMMARY')}
-            className={`flex-1 py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all ${
-              activeTab === 'ATTENDANCE_SUMMARY'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Clock size={13} />
-            <span>Attendance Logs</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTab('PUNCH')}
-            className={`flex-1 py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all ${
-              activeTab === 'PUNCH'
-                ? 'bg-emerald-600 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Smartphone size={13} />
-            <span>Mobile Punch</span>
-          </button>
-
-          {tokenRecord.restructureSummary && (
+        <div
+          role="tablist"
+          aria-label="Permitted Worker Portal Sections"
+          className="bg-slate-200/80 p-1 rounded-2xl flex gap-1 flex-wrap"
+        >
+          {allowedScopes.includes('PAYSLIP') && (
             <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveActiveTab === 'PAYSLIP'}
+              onClick={() => setActiveTab('PAYSLIP')}
+              className={`flex-1 min-w-[110px] py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                effectiveActiveTab === 'PAYSLIP'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <IndianRupee size={13} />
+              <span>Payslip</span>
+            </button>
+          )}
+
+          {allowedScopes.includes('ATTENDANCE') && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveActiveTab === 'ATTENDANCE'}
+              onClick={() => setActiveTab('ATTENDANCE')}
+              className={`flex-1 min-w-[110px] py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                effectiveActiveTab === 'ATTENDANCE'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Clock size={13} />
+              <span>Attendance Logs</span>
+            </button>
+          )}
+
+          {allowedScopes.includes('SCHEDULE') && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveActiveTab === 'SCHEDULE'}
+              onClick={() => setActiveTab('SCHEDULE')}
+              className={`flex-1 min-w-[110px] py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                effectiveActiveTab === 'SCHEDULE'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Calendar size={13} />
+              <span>Duty Schedule</span>
+            </button>
+          )}
+
+          {allowedScopes.includes('PUNCH') && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveActiveTab === 'PUNCH'}
+              onClick={() => setActiveTab('PUNCH')}
+              className={`flex-1 min-w-[110px] py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                effectiveActiveTab === 'PUNCH'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Smartphone size={13} />
+              <span>Mobile Punch</span>
+            </button>
+          )}
+
+          {allowedScopes.includes('SALARY_RESTRUCTURE') && tokenRecord.restructureSummary && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveActiveTab === 'SALARY_RESTRUCTURE'}
               onClick={() => setActiveTab('SALARY_RESTRUCTURE')}
-              className={`flex-1 py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all ${
-                activeTab === 'SALARY_RESTRUCTURE'
+              className={`flex-1 min-w-[110px] py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                effectiveActiveTab === 'SALARY_RESTRUCTURE'
                   ? 'bg-slate-900 text-white shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -737,27 +888,32 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
             </button>
           )}
 
-          <button
-            onClick={() => setActiveTab('POSH_COMPLAINT')}
-            className={`flex-1 py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-              activeTab === 'POSH_COMPLAINT'
-                ? 'bg-slate-900 text-white shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Lock size={13} />
-            <span>POSH Report</span>
-          </button>
+          {allowedScopes.includes('POSH_COMPLAINT') && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveActiveTab === 'POSH_COMPLAINT'}
+              onClick={() => setActiveTab('POSH_COMPLAINT')}
+              className={`flex-1 min-w-[110px] py-2 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                effectiveActiveTab === 'POSH_COMPLAINT'
+                  ? 'bg-slate-900 text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Lock size={13} />
+              <span>POSH Report</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* MAIN CONTAINER */}
+      {/* MAIN CONTAINER — EACH PANEL IS STRICTLY GUARDED BY BOTH effectiveActiveTab AND allowedScopes */}
       <main className="max-w-3xl mx-auto px-4 mt-4 w-full flex-1">
         
         {/* ================================================================= */}
         {/* TAB 0A: CONFIDENTIAL POSH COMPLAINT FORM (WORKER APP / PWA)       */}
         {/* ================================================================= */}
-        {activeTab === 'POSH_COMPLAINT' && (
+        {effectiveActiveTab === 'POSH_COMPLAINT' && allowedScopes.includes('POSH_COMPLAINT') && (
           <PoshComplaintForm
             tenantId={tokenRecord.tenantId}
             workers={tenantWorkers}
@@ -770,7 +926,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         {/* ================================================================= */}
         {/* TAB 0B: SALARY RESTRUCTURE ACKNOWLEDGEMENT (WHATSAPP CONSENT)     */}
         {/* ================================================================= */}
-        {activeTab === 'SALARY_RESTRUCTURE' && tokenRecord.restructureSummary && (
+        {effectiveActiveTab === 'SALARY_RESTRUCTURE' && allowedScopes.includes('SALARY_RESTRUCTURE') && tokenRecord.restructureSummary && (
           <div className="bg-white rounded-3xl p-5 sm:p-8 shadow-sm border border-slate-200 space-y-5">
             <div className="flex flex-col sm:flex-row justify-between sm:items-center pb-4 border-b border-slate-100 gap-3">
               <div>
@@ -938,11 +1094,12 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         {/* ================================================================= */}
         {/* TAB 0: ONE-TAP MOBILE PUNCH (PUNCH SCOPE / TAB)                   */}
         {/* ================================================================= */}
-        {activeTab === 'PUNCH' && worker && (
+        {effectiveActiveTab === 'PUNCH' && allowedScopes.includes('PUNCH') && worker && (
           <DeviceBoundPunchView
             tokenRecord={tokenRecord}
             worker={worker}
             tenantBranding={tenantBranding}
+            embedded={true}
             onExit={onExitToLogin}
           />
         )}
@@ -950,7 +1107,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         {/* ================================================================= */}
         {/* TAB 1: PAYSLIP VIEW WITH PROVISIONAL WATERMARK (EDGE CASE 3)      */}
         {/* ================================================================= */}
-        {activeTab === 'PAYSLIP' && (
+        {effectiveActiveTab === 'PAYSLIP' && allowedScopes.includes('PAYSLIP') && (
           <div 
             ref={payslipRef}
             className="bg-white rounded-3xl p-5 sm:p-8 shadow-sm border border-slate-200 relative overflow-hidden"
@@ -1265,7 +1422,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         {/* ================================================================= */}
         {/* TAB 2: SCHEDULE VIEW                                              */}
         {/* ================================================================= */}
-        {activeTab === 'SCHEDULE' && (
+        {effectiveActiveTab === 'SCHEDULE' && allowedScopes.includes('SCHEDULE') && (
           <div className="bg-white rounded-3xl p-5 sm:p-8 shadow-sm border border-slate-200 space-y-5">
             <div className="flex flex-col sm:flex-row justify-between sm:items-center pb-4 border-b border-slate-100 gap-2">
               <div>
@@ -1346,7 +1503,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, onExitToLogi
         {/* ================================================================= */}
         {/* TAB 3: ATTENDANCE SUMMARY                                         */}
         {/* ================================================================= */}
-        {activeTab === 'ATTENDANCE_SUMMARY' && (
+        {effectiveActiveTab === 'ATTENDANCE' && allowedScopes.includes('ATTENDANCE') && (
           <div className="bg-white rounded-3xl p-5 sm:p-8 shadow-sm border border-slate-200 space-y-5">
             <div className="flex flex-col sm:flex-row justify-between sm:items-center pb-4 border-b border-slate-100 gap-2">
               <div>

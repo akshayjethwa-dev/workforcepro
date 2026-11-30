@@ -174,7 +174,14 @@
         "workerId": { "type": "string", "maxLength": 128 },
         "workerName": { "type": "string", "maxLength": 128 },
         "workerPhone": { "type": "string", "maxLength": 32 },
-        "scope": { "type": "string", "enum": ["PAYSLIP", "SCHEDULE", "ATTENDANCE_SUMMARY", "PUNCH", "punch", "SALARY_RESTRUCTURE", "POSH_COMPLAINT"] },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["PAYSLIP", "ATTENDANCE", "SCHEDULE", "PUNCH", "SALARY_RESTRUCTURE", "POSH_COMPLAINT"]
+          }
+        },
+        "scope": { "type": "string", "enum": ["PAYSLIP", "ATTENDANCE", "SCHEDULE", "ATTENDANCE_SUMMARY", "PUNCH", "punch", "SALARY_RESTRUCTURE", "POSH_COMPLAINT"] },
         "channel": { "type": "string", "enum": ["WHATSAPP", "SMS", "COPY_LINK"] },
         "issuedBy": { "type": "string", "maxLength": 256 },
         "issuedAt": { "type": "string" },
@@ -193,7 +200,7 @@
         "deliveryStatus": { "type": "string", "enum": ["DELIVERED", "FAILED", "PENDING"] },
         "updatedAt": { "type": "string" }
       },
-      "required": ["tokenHash", "tenantId", "workerId", "scope", "expiresAt", "revoked", "accessLog"]
+      "required": ["tokenHash", "tenantId", "workerId", "scopes", "expiresAt", "revoked", "accessLog"]
     }
   },
   "firestore": {

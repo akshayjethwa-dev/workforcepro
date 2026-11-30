@@ -4,18 +4,25 @@ import {
   X, ShieldAlert, Key, Smartphone, Trash2, AlertTriangle, 
   CheckCircle2, Clock, Calendar, IndianRupee, Download, 
   FileText, ExternalLink, RefreshCw, Send, Check, Copy, UserCheck,
-  Shield, ShieldCheck, MapPin, Eye, Lock, MessageSquare
+  Shield, ShieldCheck, MapPin, Eye, Lock, MessageSquare, Edit3
 } from 'lucide-react';
 import { 
   Worker, 
   WorkerAccessToken, 
+  CanonicalMagicLinkScope,
   BoundDevice, 
   RevocationReason, 
   DpdpSubjectAccessReport,
   ConsentRecord,
   LocationDeletionRequest
 } from '../types/index';
-import { magicLinkService } from '../services/magicLinkService';
+import {
+  magicLinkService,
+  normalizeMagicLinkScopes,
+  PRIMARY_MAGIC_LINK_SCOPES,
+  MAGIC_LINK_SCOPE_META,
+  formatScopesList,
+} from '../services/magicLinkService';
 import { consentService } from '../services/consentService';
 import { LocationPrivacyModal } from './LocationPrivacyModal';
 import { WhatsAppChatSimulator } from './WhatsAppChatSimulator';
@@ -57,6 +64,11 @@ export const WorkerAccessModal: React.FC<Props> = ({
   const [tokenToRevoke, setTokenToRevoke] = useState<WorkerAccessToken | null>(null);
   const [revocationReason, setRevocationReason] = useState<RevocationReason>('suspicious access');
   const [isRevoking, setIsRevoking] = useState<boolean>(false);
+
+  // Live scope editing state (Story E451-S1)
+  const [editingScopeTokenKey, setEditingScopeTokenKey] = useState<string | null>(null);
+  const [editingScopes, setEditingScopes] = useState<CanonicalMagicLinkScope[]>([]);
+  const [isSavingScopes, setIsSavingScopes] = useState<boolean>(false);
 
   // Device unbinding state
   const [deviceToUnbind, setDeviceToUnbind] = useState<BoundDevice | null>(null);
@@ -112,6 +124,46 @@ export const WorkerAccessModal: React.FC<Props> = ({
       toast.error(err.message || 'Failed to revoke token');
     } finally {
       setIsRevoking(false);
+    }
+  };
+
+  const handleStartEditScopes = (tok: WorkerAccessToken) => {
+    const key = tok.tokenHash || tok.token;
+    setEditingScopeTokenKey(key);
+    setEditingScopes(normalizeMagicLinkScopes(tok.scopes, tok.scope));
+  };
+
+  const handleToggleEditingScope = (scopeKey: CanonicalMagicLinkScope) => {
+    setEditingScopes((prev) =>
+      prev.includes(scopeKey)
+        ? prev.filter((s) => s !== scopeKey)
+        : [...prev, scopeKey]
+    );
+  };
+
+  const handleSaveEditedScopes = async (tok: WorkerAccessToken) => {
+    setIsSavingScopes(true);
+    try {
+      const res = await magicLinkService.updateMagicLinkScopes(
+        tok.tokenHash || tok.token,
+        editingScopes,
+        managerEmail
+      );
+      if (res.updated) {
+        toast.success(
+          editingScopes.length === 0
+            ? 'Scopes cleared. Worker will see a no-permissions error on next refresh.'
+            : `Magic link scopes updated (${formatScopesList(editingScopes)}). Takes effect on next refresh.`
+        );
+        setEditingScopeTokenKey(null);
+        await loadData();
+      } else {
+        toast.error('Unable to locate magic link record to update.');
+      }
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to update magic link scopes');
+    } finally {
+      setIsSavingScopes(false);
     }
   };
 
@@ -336,13 +388,20 @@ export const WorkerAccessModal: React.FC<Props> = ({
               ) : (
                 <div className="space-y-2.5">
                   {activeTokens.map((tok) => {
+                    const tokenKey = tok.tokenHash || tok.token;
+                    const tokenScopes = normalizeMagicLinkScopes(tok.scopes, tok.scope);
+                    const isEditingThis = editingScopeTokenKey === tokenKey;
                     const expiry = new Date(tok.expiresAt);
                     const expiresHours = Math.max(0, Math.round((expiry.getTime() - Date.now()) / 3600000));
                     const distinctDevices = new Set(tok.accessLog?.map(a => a.deviceFingerprint) || []).size;
+                    const editableScopePool: CanonicalMagicLinkScope[] = [
+                      ...PRIMARY_MAGIC_LINK_SCOPES,
+                      ...(tokenScopes.includes('POSH_COMPLAINT') ? (['POSH_COMPLAINT'] as CanonicalMagicLinkScope[]) : []),
+                    ];
 
                     return (
                       <div 
-                        key={tok.tokenHash || tok.token}
+                        key={tokenKey}
                         className={`p-3.5 rounded-2xl border transition-all ${
                           tok.flaggedMultiDevice 
                             ? 'bg-amber-50/70 border-amber-300 ring-1 ring-amber-400/30' 
@@ -350,12 +409,23 @@ export const WorkerAccessModal: React.FC<Props> = ({
                         }`}
                       >
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5">
-                            <span className="px-2 py-1 rounded-xl bg-blue-50 text-blue-700 font-bold text-[11px] border border-blue-200">
-                              {tok.scope}
-                            </span>
-                            <span className="text-xs font-semibold text-slate-800">
-                              Channel: <strong className="text-slate-900">{tok.channel}</strong>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {tokenScopes.length === 0 ? (
+                              <span className="px-2 py-0.5 rounded-lg bg-rose-100 text-rose-800 font-mono font-bold text-[10px] border border-rose-200">
+                                NO PERMISSIONS
+                              </span>
+                            ) : (
+                              tokenScopes.map((sc) => (
+                                <span
+                                  key={sc}
+                                  className="px-2 py-0.5 rounded-lg bg-blue-50 text-blue-700 font-mono font-bold text-[10px] border border-blue-200"
+                                >
+                                  {sc}
+                                </span>
+                              ))
+                            )}
+                            <span className="text-xs font-semibold text-slate-600 ml-1">
+                              via <strong className="text-slate-900">{tok.channel}</strong>
                             </span>
                             {tok.flaggedMultiDevice && (
                               <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-[10px] flex items-center gap-1">
@@ -365,16 +435,96 @@ export const WorkerAccessModal: React.FC<Props> = ({
                             )}
                           </div>
 
-                          {/* Single-tap Revoke Button */}
-                          <button
-                            type="button"
-                            onClick={() => setTokenToRevoke(tok)}
-                            className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs border border-rose-200 transition-colors self-start sm:self-auto flex items-center gap-1 active:scale-95 cursor-pointer"
-                          >
-                            <Trash2 size={12} />
-                            <span>Revoke Access</span>
-                          </button>
+                          <div className="flex items-center gap-1.5 self-start sm:self-auto">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                isEditingThis ? setEditingScopeTokenKey(null) : handleStartEditScopes(tok)
+                              }
+                              className="px-2.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-xs border border-indigo-200 transition-colors flex items-center gap-1 cursor-pointer"
+                            >
+                              <Edit3 size={12} />
+                              <span>{isEditingThis ? 'Cancel' : 'Edit Scopes'}</span>
+                            </button>
+
+                            {/* Single-tap Revoke Button */}
+                            <button
+                              type="button"
+                              onClick={() => setTokenToRevoke(tok)}
+                              className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs border border-rose-200 transition-colors flex items-center gap-1 active:scale-95 cursor-pointer"
+                            >
+                              <Trash2 size={12} />
+                              <span>Revoke Access</span>
+                            </button>
+                          </div>
                         </div>
+
+                        {/* Inline Scope Editor (Immediate reflection on worker next page refresh) */}
+                        {isEditingThis && (
+                          <div className="mt-3 p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-indigo-950">
+                                Update Permitted Scopes (Firestore Live Sync)
+                              </span>
+                              <span className="text-[10px] font-mono text-indigo-700">
+                                {editingScopes.length} selected
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap gap-1.5">
+                              {editableScopePool.map((sc) => {
+                                const checked = editingScopes.includes(sc);
+                                return (
+                                  <button
+                                    key={sc}
+                                    type="button"
+                                    role="checkbox"
+                                    aria-checked={checked}
+                                    onClick={() => handleToggleEditingScope(sc)}
+                                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                                      checked
+                                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <span className={`w-3.5 h-3.5 rounded flex items-center justify-center border ${checked ? 'bg-white/20 border-white/40' : 'border-slate-300'}`}>
+                                      {checked && <Check size={10} strokeWidth={3} />}
+                                    </span>
+                                    <span>{MAGIC_LINK_SCOPE_META[sc]?.shortLabel || sc}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            {editingScopes.length === 0 && (
+                              <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 flex items-center gap-1.5">
+                                <AlertTriangle size={13} className="text-amber-600 shrink-0" />
+                                <span>
+                                  Saving with 0 scopes will immediately show &quot;This link has no permissions. Please contact your manager.&quot; on the worker&apos;s next refresh.
+                                </span>
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditingScopeTokenKey(null)}
+                                className="px-3 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSavingScopes}
+                                onClick={() => handleSaveEditedScopes(tok)}
+                                className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                {isSavingScopes ? <RefreshCw size={12} className="animate-spin" /> : <Check size={12} />}
+                                <span>Save Scopes</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 font-mono">
                           <div>
@@ -756,8 +906,10 @@ export const WorkerAccessModal: React.FC<Props> = ({
                       className="p-3 rounded-2xl border border-slate-200 bg-slate-50 flex items-center justify-between text-xs"
                     >
                       <div>
-                        <div className="font-bold text-slate-800 flex items-center gap-2">
-                          <span className="font-mono text-slate-500">{tok.scope}</span>
+                        <div className="font-bold text-slate-800 flex items-center gap-2 flex-wrap">
+                          <span className="font-mono text-slate-500">
+                            {formatScopesList(normalizeMagicLinkScopes(tok.scopes, tok.scope))}
+                          </span>
                           <span className="px-2 py-0.2 rounded-full bg-rose-100 text-rose-800 text-[10px] font-bold">
                             Reason: {tok.revocationReason || 'Expired / Revoked'}
                           </span>

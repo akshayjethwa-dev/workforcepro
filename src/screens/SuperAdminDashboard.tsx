@@ -7,10 +7,17 @@ import {
 import { dbService } from '../services/db';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
-import { SubscriptionTier, PlanLimits, WorkerAccessToken, RevocationReason, CanonicalRole } from '../types/index';
+import { SubscriptionTier, PlanLimits, WorkerAccessToken, CanonicalMagicLinkScope, RevocationReason, CanonicalRole } from '../types/index';
 import { crossTenantVerification, CrossTenantVerificationReport } from '../services/crossTenantVerification';
 import { tenantSecurityService, SecurityAlert, TenantAuditLogEntry, SoftDeletedTenant } from '../services/tenantSecurityService';
-import { magicLinkService } from '../services/magicLinkService';
+import {
+  magicLinkService,
+  normalizeMagicLinkScopes,
+  normalizeMagicLinkScope,
+  PRIMARY_MAGIC_LINK_SCOPES,
+  MAGIC_LINK_SCOPE_META,
+  formatScopesList,
+} from '../services/magicLinkService';
 import { WhiteLabelModal } from '../components/WhiteLabelModal';
 import { FeatureFlagsManager } from '../components/FeatureFlagsManager';
 import { useNavigate } from 'react-router-dom';
@@ -65,6 +72,9 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ initia
   const [tokenToRevoke, setTokenToRevoke] = useState<WorkerAccessToken | null>(null);
   const [revocationReason, setRevocationReason] = useState<RevocationReason>('suspicious access');
   const [isRevokingToken, setIsRevokingToken] = useState(false);
+  const [editingDpdpTokenHash, setEditingDpdpTokenHash] = useState<string | null>(null);
+  const [editingDpdpScopes, setEditingDpdpScopes] = useState<CanonicalMagicLinkScope[]>([]);
+  const [savingDpdpScopes, setSavingDpdpScopes] = useState(false);
 
   // --- NEW: Create Reseller State ---
   const [showCreateReseller, setShowCreateReseller] = useState(false);
@@ -138,6 +148,31 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ initia
       toast.error(err.message || 'Failed to revoke token');
     } finally {
       setIsRevokingToken(false);
+    }
+  };
+
+  const handleSaveDpdpScopes = async (tokenItem: WorkerAccessToken) => {
+    setSavingDpdpScopes(true);
+    try {
+      const res = await magicLinkService.updateMagicLinkScopes(
+        tokenItem.tokenHash || tokenItem.token,
+        editingDpdpScopes,
+        profile?.email || 'superadmin@workforcepro.app'
+      );
+      if (res.updated) {
+        toast.success(
+          editingDpdpScopes.length === 0
+            ? 'Scopes cleared. Worker will see a no-permissions error on refresh.'
+            : `Updated link scopes: ${formatScopesList(editingDpdpScopes)}`
+        );
+        setEditingDpdpTokenHash(null);
+        const freshTokens = await magicLinkService.fetchAllTokensFromFirestore();
+        setDpdpTokens(freshTokens);
+      }
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to update link scopes');
+    } finally {
+      setSavingDpdpScopes(false);
     }
   };
 
@@ -978,7 +1013,11 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ initia
                           const now = new Date();
                           const filteredDpdpTokens = dpdpTokens.filter(t => {
                               const matchesTenant = dpdpFilter.tenantId === 'ALL' || t.tenantId === dpdpFilter.tenantId;
-                              const matchesScope = dpdpFilter.scope === 'ALL' || t.scope === dpdpFilter.scope;
+                              const tScopes = normalizeMagicLinkScopes(t.scopes, t.scope);
+                              const normalizedFilterScope = normalizeMagicLinkScope(dpdpFilter.scope);
+                              const matchesScope =
+                                dpdpFilter.scope === 'ALL' ||
+                                (normalizedFilterScope ? tScopes.includes(normalizedFilterScope) : false);
                               const isRevoked = t.revoked;
                               const isExpired = new Date(t.expiresAt) <= now;
                               const isActive = !isRevoked && !isExpired;
@@ -1009,13 +1048,13 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ initia
 
                           const exportDpdpCsv = () => {
                               const rows = [
-                                  ['Token Hash', 'Worker ID', 'Worker Name', 'Tenant ID', 'Scope', 'Channel', 'Status', 'Issued By', 'Sent At', 'Expires At', 'Last Used At', 'Revoked At', 'Revoked By', 'Revocation Reason'],
+                                  ['Token Hash', 'Worker ID', 'Worker Name', 'Tenant ID', 'Scopes', 'Channel', 'Status', 'Issued By', 'Sent At', 'Expires At', 'Last Used At', 'Revoked At', 'Revoked By', 'Revocation Reason'],
                                   ...filteredDpdpTokens.map(t => [
                                       t.tokenHash,
                                       t.workerId,
                                       `"${t.workerName}"`,
                                       t.tenantId,
-                                      t.scope,
+                                      `"${normalizeMagicLinkScopes(t.scopes, t.scope).join('|') || 'NONE'}"`,
                                       t.channel,
                                       t.revoked ? 'REVOKED' : new Date(t.expiresAt) <= now ? 'EXPIRED' : 'ACTIVE',
                                       t.issuedBy,
@@ -1057,9 +1096,10 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ initia
                                       <div className="flex items-center gap-2 shrink-0">
                                           <button
                                               type="button"
-                                              onClick={() => {
-                                                  setDpdpTokens(magicLinkService.getAllTokens());
-                                                  toast.info('Refreshed token registry');
+                                              onClick={async () => {
+                                                  const fresh = await magicLinkService.fetchAllTokensFromFirestore();
+                                                  setDpdpTokens(fresh);
+                                                  toast.info('Refreshed token registry from Firestore');
                                               }}
                                               className="px-3 py-1.5 bg-white border border-gray-200 text-gray-700 hover:bg-gray-50 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-2xs"
                                               title="Refresh tokens"
@@ -1139,8 +1179,9 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ initia
                                       >
                                           <option value="ALL">All Scopes</option>
                                           <option value="PAYSLIP">Payslip</option>
+                                          <option value="ATTENDANCE">Attendance</option>
                                           <option value="SCHEDULE">Schedule</option>
-                                          <option value="ATTENDANCE_SUMMARY">Attendance Summary</option>
+                                          <option value="PUNCH">Punch</option>
                                       </select>
 
                                       {/* Status Filter */}
@@ -1179,6 +1220,9 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ initia
                                                       </tr>
                                                   ) : (
                                                       filteredDpdpTokens.map(tokenItem => {
+                                                          const tokenKey = tokenItem.tokenHash || tokenItem.token;
+                                                          const tokenScopes = normalizeMagicLinkScopes(tokenItem.scopes, tokenItem.scope);
+                                                          const isEditingRow = editingDpdpTokenHash === tokenKey;
                                                           const isRevoked = tokenItem.revoked;
                                                           const isExpired = new Date(tokenItem.expiresAt) <= now;
                                                           const isActive = !isRevoked && !isExpired;
@@ -1187,23 +1231,86 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ initia
                                                           const isFlagged = distinctDevices > 2;
 
                                                           return (
-                                                              <tr key={tokenItem.tokenHash || tokenItem.token} className="hover:bg-gray-50/70 transition-colors">
+                                                              <tr key={tokenKey} className="hover:bg-gray-50/70 transition-colors">
                                                                   <td className="py-2.5 px-3">
                                                                       <div className="font-bold text-gray-900 font-sans">{tokenItem.workerName}</div>
                                                                       <div className="text-[10px] text-gray-500">ID: {tokenItem.workerId}</div>
                                                                       <div className="text-[10px] text-indigo-600 font-mono">Tenant: {tokenItem.tenantId}</div>
                                                                   </td>
                                                                   <td className="py-2.5 px-3">
-                                                                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold ${
-                                                                          tokenItem.scope === 'PAYSLIP' ? 'bg-blue-100 text-blue-800' :
-                                                                          tokenItem.scope === 'SCHEDULE' ? 'bg-indigo-100 text-indigo-800' :
-                                                                          'bg-emerald-100 text-emerald-800'
-                                                                      }`}>
-                                                                          {tokenItem.scope}
-                                                                      </span>
-                                                                      <div className="text-[10px] text-gray-500 font-sans mt-0.5">
-                                                                          via {tokenItem.channel}
-                                                                      </div>
+                                                                      {isEditingRow ? (
+                                                                          <div className="space-y-1.5 font-sans">
+                                                                              <div className="flex flex-wrap gap-1">
+                                                                                  {PRIMARY_MAGIC_LINK_SCOPES.map((sc) => {
+                                                                                      const checked = editingDpdpScopes.includes(sc);
+                                                                                      return (
+                                                                                          <button
+                                                                                              key={sc}
+                                                                                              type="button"
+                                                                                              onClick={() =>
+                                                                                                  setEditingDpdpScopes((prev) =>
+                                                                                                      prev.includes(sc)
+                                                                                                          ? prev.filter((x) => x !== sc)
+                                                                                                          : [...prev, sc]
+                                                                                                  )
+                                                                                              }
+                                                                                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                                                                                                  checked
+                                                                                                      ? 'bg-indigo-600 text-white border-indigo-600'
+                                                                                                      : 'bg-white text-gray-600 border-gray-300'
+                                                                                              }`}
+                                                                                          >
+                                                                                              {MAGIC_LINK_SCOPE_META[sc]?.shortLabel || sc}
+                                                                                          </button>
+                                                                                      );
+                                                                                  })}
+                                                                              </div>
+                                                                              <div className="flex items-center gap-1.5">
+                                                                                  <button
+                                                                                      type="button"
+                                                                                      disabled={savingDpdpScopes}
+                                                                                      onClick={() => handleSaveDpdpScopes(tokenItem)}
+                                                                                      className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                                                                  >
+                                                                                      {savingDpdpScopes ? 'Saving...' : 'Save'}
+                                                                                  </button>
+                                                                                  <button
+                                                                                      type="button"
+                                                                                      onClick={() => setEditingDpdpTokenHash(null)}
+                                                                                      className="px-2 py-0.5 rounded bg-gray-100 hover:bg-gray-200 text-gray-700 text-[10px] font-semibold cursor-pointer"
+                                                                                  >
+                                                                                      Cancel
+                                                                                  </button>
+                                                                              </div>
+                                                                          </div>
+                                                                      ) : (
+                                                                          <>
+                                                                              <div className="flex flex-wrap gap-1">
+                                                                                  {tokenScopes.length === 0 ? (
+                                                                                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-800">
+                                                                                          NO PERMISSIONS
+                                                                                      </span>
+                                                                                  ) : (
+                                                                                      tokenScopes.map((sc) => (
+                                                                                          <span
+                                                                                              key={sc}
+                                                                                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold ${
+                                                                                                  sc === 'PAYSLIP' ? 'bg-blue-100 text-blue-800' :
+                                                                                                  sc === 'SCHEDULE' ? 'bg-indigo-100 text-indigo-800' :
+                                                                                                  sc === 'PUNCH' ? 'bg-emerald-100 text-emerald-800' :
+                                                                                                  'bg-slate-100 text-slate-800'
+                                                                                              }`}
+                                                                                          >
+                                                                                              {sc}
+                                                                                          </span>
+                                                                                      ))
+                                                                                  )}
+                                                                              </div>
+                                                                              <div className="text-[10px] text-gray-500 font-sans mt-0.5">
+                                                                                  via {tokenItem.channel}
+                                                                              </div>
+                                                                          </>
+                                                                      )}
                                                                   </td>
                                                                   <td className="py-2.5 px-3">
                                                                       <div className="flex items-center gap-1 text-gray-700">
@@ -1244,14 +1351,31 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({ initia
                                                                   </td>
                                                                   <td className="py-2.5 px-3 text-right">
                                                                       {isActive && (
-                                                                          <button
-                                                                              type="button"
-                                                                              onClick={() => setTokenToRevoke(tokenItem)}
-                                                                              className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-bold transition-all shadow-2xs cursor-pointer"
-                                                                              title="Single-tap revoke token"
-                                                                          >
-                                                                              Revoke
-                                                                          </button>
+                                                                          <div className="inline-flex items-center gap-1.5">
+                                                                              <button
+                                                                                  type="button"
+                                                                                  onClick={() => {
+                                                                                      if (isEditingRow) {
+                                                                                          setEditingDpdpTokenHash(null);
+                                                                                      } else {
+                                                                                          setEditingDpdpTokenHash(tokenKey);
+                                                                                          setEditingDpdpScopes(tokenScopes);
+                                                                                      }
+                                                                                  }}
+                                                                                  className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-bold transition-all shadow-2xs cursor-pointer"
+                                                                                  title="Edit permitted scopes"
+                                                                              >
+                                                                                  {isEditingRow ? 'Close' : 'Scopes'}
+                                                                              </button>
+                                                                              <button
+                                                                                  type="button"
+                                                                                  onClick={() => setTokenToRevoke(tokenItem)}
+                                                                                  className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-bold transition-all shadow-2xs cursor-pointer"
+                                                                                  title="Single-tap revoke token"
+                                                                              >
+                                                                                  Revoke
+                                                                              </button>
+                                                                          </div>
                                                                       )}
                                                                   </td>
                                                               </tr>
