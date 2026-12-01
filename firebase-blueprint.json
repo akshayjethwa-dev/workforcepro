@@ -90,6 +90,42 @@
       },
       "required": ["id", "tenantId", "month", "status"]
     },
+    "PayrollRecord": {
+      "title": "PayrollRecord",
+      "description": "Worker-scoped payslip record persisted by tenantId, workerId, and payPeriod for worker magic link portal access",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "workerId": { "type": "string", "maxLength": 128 },
+        "month": { "type": "string", "maxLength": 16 },
+        "payPeriod": { "type": "string", "maxLength": 32 },
+        "netPayable": { "type": "number" },
+        "status": { "type": "string", "enum": ["DRAFT", "FINALIZED", "PAID"] },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "tenantId", "workerId", "month", "netPayable", "status"]
+    },
+    "Shift": {
+      "title": "Shift",
+      "description": "Scheduled worker shift assignment partitioned by tenantId, workerId, and date",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "workerId": { "type": "string", "maxLength": 128 },
+        "assignedWorkerId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 16 },
+        "shiftName": { "type": "string", "maxLength": 128 },
+        "startTime": { "type": "string", "maxLength": 16 },
+        "endTime": { "type": "string", "maxLength": 16 },
+        "durationHours": { "type": "number" },
+        "department": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["DRAFT", "PUBLISHED", "SCHEDULED", "WEEKLY_OFF", "COMPLETED", "CANCELLED"] },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "tenantId", "workerId", "date", "shiftName", "status"]
+    },
     "OrgSettings": {
       "title": "OrgSettings",
       "description": "Tenant configuration (shifts, branches, statutory settings) writable only by TENANT_ADMIN and SUPER_ADMIN",
@@ -223,6 +259,14 @@
     "/payroll/{payrollId}": {
       "schema": "Payroll",
       "description": "Monthly payroll ledgers restricted to TENANT_ADMIN and SUPER_ADMIN"
+    },
+    "/payroll_records/{recordId}": {
+      "schema": "PayrollRecord",
+      "description": "Worker payslip records queried by workerId and tenantId for latest pay period"
+    },
+    "/shifts/{shiftId}": {
+      "schema": "Shift",
+      "description": "Scheduled upcoming worker shifts queried by workerId and tenantId"
     },
     "/settings/{tenantId}": {
       "schema": "OrgSettings",

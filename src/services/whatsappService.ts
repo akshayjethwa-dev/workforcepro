@@ -1,10 +1,10 @@
-import { 
-  Worker, 
-  AttendanceRecord, 
-  Punch, 
-  WhatsAppBridgeConfig, 
-  WhatsAppMessage, 
-  WhatsAppCommandKey, 
+import {
+  Worker,
+  AttendanceRecord,
+  Punch,
+  WhatsAppBridgeConfig,
+  WhatsAppMessage,
+  WhatsAppCommandKey,
   WhatsAppOptOutRecord,
   WhatsAppRateLimitRecord,
   WhatsAppSharedPhoneBinding,
@@ -17,6 +17,10 @@ import { magicLinkService, validateWorkerPhone } from './magicLinkService';
 import { inboxService } from './inboxService';
 import { geoUtils } from '../utils/geo';
 import { entitlementService } from './entitlementService';
+import {
+  workerPortalDataService,
+  getCurrentLocalMonthIso,
+} from './workerPortalDataService';
 
 const WHATSAPP_CONFIG_KEY = 'workforce_whatsapp_config';
 const WHATSAPP_MESSAGES_KEY = 'workforce_whatsapp_messages';
@@ -368,7 +372,7 @@ export const whatsappService = {
     // If unallocated and multiple exist:
     const primary = allMatchingWorkers[0];
     const secondary = allMatchingWorkers[1];
-    
+
     // Auto-bind to primary worker, reject secondary worker access
     sharedBindings[key] = {
       phone: cleanPhone,
@@ -412,7 +416,7 @@ export const whatsappService = {
     const config = getStoredConfig(params.tenantId);
     const nowIso = new Date().toISOString();
     const serverTimestamp = nowIso;
-    const { cleanPhone, formattedDisplay } = validateWorkerPhone(params.fromPhone);
+    const { cleanPhone } = validateWorkerPhone(params.fromPhone);
 
     // 1. Gated on E11 Bridge Live for Tenant
     const entitlements = await entitlementService.getTenantEntitlements(params.tenantId).catch(() => null);
@@ -611,10 +615,15 @@ export const whatsappService = {
 
     // ------------------------------------------------------------------
     // COMMAND: PAYSLIP
-    // Returns 72-hour scoped short token link; keeps PII out of WhatsApp store
+    // Queries Firestore payroll_records for the latest pay period and
+    // returns a 72-hour scoped short token link; keeps PII out of WhatsApp store.
     // ------------------------------------------------------------------
     if (command === 'PAYSLIP') {
-      const targetMonth = new Date().toISOString().slice(0, 7);
+      const payslipResult = await workerPortalDataService
+        .fetchLatestWorkerPayslip(params.tenantId, worker.id)
+        .catch(() => ({ latest: null, history: [], sourceCollection: null }));
+      const targetMonth = payslipResult.latest?.month || getCurrentLocalMonthIso();
+
       const linkRes = await magicLinkService.createWorkerMagicLink({
         tenantId: params.tenantId,
         worker,
@@ -625,7 +634,10 @@ export const whatsappService = {
         targetMonth
       });
 
-      const reply = `नमस्ते ${worker.name}! आपकी ${targetMonth} की payslip तैयार है / Your payslip is ready:\n🔗 ${linkRes.universalUrl}\n(Link expires in 72h — PII kept secure outside WhatsApp)`;
+      const reply = payslipResult.latest
+        ? `नमस्ते ${worker.name}! आपकी ${targetMonth} की payslip तैयार है / Your latest payslip (${targetMonth}) is ready:\n🔗 ${linkRes.universalUrl}\n(Link expires in 72h — PII kept secure outside WhatsApp)`
+        : `नमस्ते ${worker.name}! अभी तक कोई वेतन पर्ची प्रकाशित नहीं हुई है / No published payslip found yet. Check status anytime here:\n🔗 ${linkRes.universalUrl}\n(Link expires in 72h)`;
+
       whatsappService.recordMessage(params.tenantId, {
         id: `msg_out_${Date.now()}`,
         tenantId: params.tenantId,
@@ -645,15 +657,20 @@ export const whatsappService = {
 
     // ------------------------------------------------------------------
     // COMMAND: SCHEDULE
-    // Returns today's shift info + 72-hour scoped schedule link
+    // Queries Firestore shifts collection for upcoming dates filtered by workerId
+    // + returns 72-hour scoped schedule link (no hardcoded dummy shift/site).
     // ------------------------------------------------------------------
     if (command === 'SCHEDULE') {
-      const orgSettings = await dbService.getOrgSettings(params.tenantId).catch(() => null);
-      const shift = orgSettings?.shifts?.find(s => s.id === worker.shiftId) || {
-        name: 'General Shift',
-        startTime: '09:00',
-        endTime: '18:00'
-      };
+      const [scheduleResult, orgSettings] = await Promise.all([
+        workerPortalDataService
+          .fetchUpcomingWorkerShifts(params.tenantId, worker.id)
+          .catch(() => ({ shifts: [], fromDate: '' })),
+        dbService.getOrgSettings(params.tenantId).catch(() => null),
+      ]);
+
+      const nextShift = scheduleResult.shifts[0] || null;
+      const assignedShiftConfig = orgSettings?.shifts?.find(s => s.id === worker.shiftId) || null;
+      const defaultSite = orgSettings?.baseLocation?.address;
 
       const linkRes = await magicLinkService.createWorkerMagicLink({
         tenantId: params.tenantId,
@@ -664,7 +681,21 @@ export const whatsappService = {
         ttlHours: 72
       });
 
-      const reply = `नमस्ते ${worker.name}! आज का कार्य शेड्यूल / Today's Shift:\n⏰ ${shift.name}: ${shift.startTime} - ${shift.endTime}\n📍 Worksite: Production Floor #1\n🔗 पूरा शेड्यूल देखें / View Full Roster:\n${linkRes.universalUrl}\n(Link valid for 72h)`;
+      let shiftSummaryLines: string;
+      if (nextShift) {
+        const siteLabel = nextShift.location || nextShift.department || defaultSite;
+        shiftSummaryLines = `📅 ${nextShift.date}\n⏰ ${nextShift.shiftName}: ${nextShift.startTime} - ${nextShift.endTime}${
+          siteLabel ? `\n📍 Worksite: ${siteLabel}` : ''
+        }`;
+      } else if (assignedShiftConfig) {
+        shiftSummaryLines = `⏰ ${assignedShiftConfig.name}: ${assignedShiftConfig.startTime} - ${assignedShiftConfig.endTime}${
+          defaultSite ? `\n📍 Worksite: ${defaultSite}` : ''
+        }`;
+      } else {
+        shiftSummaryLines = `ℹ️ No upcoming shifts are published yet.`;
+      }
+
+      const reply = `नमस्ते ${worker.name}! आपका कार्य शेड्यूल / Upcoming Shift:\n${shiftSummaryLines}\n🔗 पूरा शेड्यूल देखें / View Full Roster:\n${linkRes.universalUrl}\n(Link valid for 72h)`;
       whatsappService.recordMessage(params.tenantId, {
         id: `msg_out_${Date.now()}`,
         tenantId: params.tenantId,
@@ -684,14 +715,19 @@ export const whatsappService = {
 
     // ------------------------------------------------------------------
     // COMMAND: ATTENDANCE SUMMARY
-    // Returns month-to-date presence counts + calendar link
+    // Queries Firestore attendance collection for the current month filtered by workerId
+    // + returns calendar link.
     // ------------------------------------------------------------------
     if (command === 'ATTENDANCE') {
-      const history = await dbService.getAttendanceHistory(params.tenantId).catch(() => []);
-      const currentMonth = new Date().toISOString().slice(0, 7);
-      const workerRecords = history.filter(r => r.workerId === worker.id && (r.date || '').startsWith(currentMonth));
+      const currentMonth = getCurrentLocalMonthIso();
+      const attendanceResult = await workerPortalDataService
+        .fetchCurrentMonthWorkerAttendance(params.tenantId, worker.id, currentMonth)
+        .catch(() => ({ records: [] as AttendanceRecord[], month: currentMonth }));
+      const workerRecords = attendanceResult.records;
 
-      const presentCount = workerRecords.filter(r => r.status === 'PRESENT').length;
+      const presentCount = workerRecords.filter(
+        r => r.status === 'PRESENT' || r.status === 'HOLIDAY_WORKED'
+      ).length;
       const halfDayCount = workerRecords.filter(r => r.status === 'HALF_DAY').length;
       const otHours = workerRecords.reduce((acc, r) => acc + (r.hours?.overtime || 0), 0);
 
@@ -768,11 +804,12 @@ export const whatsappService = {
 
     // ------------------------------------------------------------------
     // COMMAND: LEAVE
+    // Uses worker's actual leave balances without hardcoded defaults.
     // ------------------------------------------------------------------
     if (command === 'LEAVE') {
-      const cl = worker.leaveBalances?.cl ?? 4;
-      const sl = worker.leaveBalances?.sl ?? 3;
-      const pl = worker.leaveBalances?.pl ?? 6;
+      const cl = worker.leaveBalances?.cl ?? 0;
+      const sl = worker.leaveBalances?.sl ?? 0;
+      const pl = worker.leaveBalances?.pl ?? 0;
 
       const linkRes = await magicLinkService.createWorkerMagicLink({
         tenantId: params.tenantId,
@@ -812,8 +849,6 @@ export const whatsappService = {
       const timeFormatted = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false });
 
       // Top Edge Case 4: "IN" during payroll lock
-      // Check if current month payroll is locked
-      const currentMonth = serverTimestamp.slice(0, 7);
       const orgSettings = await dbService.getOrgSettings(params.tenantId).catch(() => null);
       if (orgSettings?.ewaConfig?.isPayrollLocked) {
         const lockReply = `Punch not available — payroll is being processed for this period.`;
@@ -877,8 +912,8 @@ export const whatsappService = {
 
       // Location / Geofence Check
       let isGeofenceViolation = false;
-      let siteName = 'Plant #1 Production Site';
-      const siteConfig = orgSettings?.baseLocation || { lat: 28.5355, lng: 77.3910, radius: 150, address: 'Plant #1 Production Site' };
+      let siteName = orgSettings?.baseLocation?.address || 'Primary Worksite';
+      const siteConfig = orgSettings?.baseLocation || { lat: 28.5355, lng: 77.3910, radius: 150, address: siteName };
 
       if (params.location) {
         const geofenceEval = geoUtils.checkGeofenceWithHysteresis(
@@ -1115,9 +1150,9 @@ export const whatsappService = {
    * Shift Reminder Proactive Notification
    */
   sendShiftReminder: async (
-    tenantId: string, 
-    worker: Worker, 
-    shift: ShiftConfig, 
+    tenantId: string,
+    worker: Worker,
+    shift: ShiftConfig,
     siteName = 'Production Site #1'
   ): Promise<{ delivered: boolean; reason?: string }> => {
     const config = getStoredConfig(tenantId);
@@ -1203,7 +1238,14 @@ export const whatsappService = {
       return { delivered: false, reason: 'Worker opted out via STOP' };
     }
 
-    const targetMonth = monthStr || new Date().toISOString().slice(0, 7);
+    let targetMonth = monthStr;
+    if (!targetMonth) {
+      const latestPayslip = await workerPortalDataService
+        .fetchLatestWorkerPayslip(tenantId, worker.id)
+        .catch(() => ({ latest: null, history: [], sourceCollection: null }));
+      targetMonth = latestPayslip.latest?.month || getCurrentLocalMonthIso();
+    }
+
     const linkRes = await magicLinkService.createWorkerMagicLink({
       tenantId,
       worker,

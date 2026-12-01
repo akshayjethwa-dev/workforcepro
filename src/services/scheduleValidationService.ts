@@ -1,3 +1,5 @@
+import { doc, setDoc } from 'firebase/firestore';
+import { db } from '../lib/firebase';
 import { 
   RosterShift, 
   RosterSchedule,
@@ -569,6 +571,33 @@ class ScheduleValidationService {
       rosters.push(publishedRoster);
     }
     localStorage.setItem(`${this.rostersKey}_${tenantId}`, JSON.stringify(rosters));
+
+    // Persist published shifts to Firestore `shifts` collection for real-time worker portal queries
+    if (tenantId && tenantId !== 'demo-tenant-id') {
+      try {
+        const writeOps = publishedRoster.shifts
+          .filter((s) => Boolean(s.assignedWorkerId))
+          .map((shift) =>
+            setDoc(
+              doc(db, 'shifts', shift.id),
+              {
+                ...shift,
+                tenantId,
+                workerId: shift.assignedWorkerId,
+                assignedWorkerId: shift.assignedWorkerId,
+                workerName: shift.assignedWorkerName || '',
+                rosterScheduleId: publishedRoster.id,
+                status: 'PUBLISHED',
+                updatedAt: publishedRoster.updatedAt,
+              },
+              { merge: true }
+            )
+          );
+        await Promise.all(writeOps);
+      } catch (err) {
+        console.warn('[ScheduleValidationService] Firestore shifts sync notice:', err);
+      }
+    }
 
     // Audit trail
     await tenantSecurityService.logTenantAccess({

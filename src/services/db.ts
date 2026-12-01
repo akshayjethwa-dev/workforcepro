@@ -2212,7 +2212,25 @@ export const dbService = {
           .filter(d => d.data().workerId === workerId)
           .map(d => deleteDoc(doc(db, "payrolls", d.id)));
 
-      await Promise.all([...attendanceDeletes, ...advanceDeletes, ...payrollDeletes]);
+      const payrollRecordsQ = query(collection(db, "payroll_records"), where("tenantId", "==", tenantId));
+      const payrollRecordsSnap = await getDocs(payrollRecordsQ);
+      const payrollRecordDeletes = payrollRecordsSnap.docs
+          .filter(d => d.data().workerId === workerId)
+          .map(d => deleteDoc(doc(db, "payroll_records", d.id)));
+
+      const shiftsQ = query(collection(db, "shifts"), where("tenantId", "==", tenantId));
+      const shiftsSnap = await getDocs(shiftsQ);
+      const shiftDeletes = shiftsSnap.docs
+          .filter(d => d.data().workerId === workerId || d.data().assignedWorkerId === workerId)
+          .map(d => deleteDoc(doc(db, "shifts", d.id)));
+
+      await Promise.all([
+        ...attendanceDeletes,
+        ...advanceDeletes,
+        ...payrollDeletes,
+        ...payrollRecordDeletes,
+        ...shiftDeletes
+      ]);
       await deleteDoc(doc(db, "workers", workerId));
     } catch (e) {
       console.warn("deleteWorker error:", e);
@@ -2935,7 +2953,15 @@ export const dbService = {
       return;
     }
     try {
-      await setDoc(doc(db, "payrolls", payroll.id), payroll, { merge: true });
+      const payrollRecordDoc = {
+        ...payroll,
+        payPeriod: payroll.month,
+        updatedAt: new Date().toISOString(),
+      };
+      await Promise.all([
+        setDoc(doc(db, "payroll_records", payroll.id), payrollRecordDoc, { merge: true }),
+        setDoc(doc(db, "payrolls", payroll.id), payrollRecordDoc, { merge: true }),
+      ]);
     } catch (e) {
       console.warn("savePayroll firestore write error, caching locally:", e);
       try {
@@ -3045,11 +3071,19 @@ export const dbService = {
       const attendanceDeletes = attendanceSnap.docs.map(d => deleteDoc(doc(db, "attendance", d.id)));
       await Promise.all(attendanceDeletes);
 
-      // 3. Delete all payrolls
+      // 3. Delete all payrolls & payroll_records & shifts
       const payrollsQ = query(collection(db, "payrolls"), where("tenantId", "==", tenantId));
       const payrollsSnap = await getDocs(payrollsQ);
       const payrollDeletes = payrollsSnap.docs.map(d => deleteDoc(doc(db, "payrolls", d.id)));
       await Promise.all(payrollDeletes);
+
+      const payrollRecordsQ = query(collection(db, "payroll_records"), where("tenantId", "==", tenantId));
+      const payrollRecordsSnap = await getDocs(payrollRecordsQ);
+      await Promise.all(payrollRecordsSnap.docs.map(d => deleteDoc(doc(db, "payroll_records", d.id))));
+
+      const shiftsQ = query(collection(db, "shifts"), where("tenantId", "==", tenantId));
+      const shiftsSnap = await getDocs(shiftsQ);
+      await Promise.all(shiftsSnap.docs.map(d => deleteDoc(doc(db, "shifts", d.id))));
 
       // 4. Delete all advances
       const advancesQ = query(collection(db, "advances"), where("tenantId", "==", tenantId));

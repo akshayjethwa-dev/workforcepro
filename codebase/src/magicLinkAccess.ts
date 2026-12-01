@@ -239,10 +239,13 @@ async function evaluateScopedMagicLinkAccess(
 
   const tenantId = String(linkData.tenantId || "");
   const workerId = String(linkData.workerId || "");
+  const now = new Date();
+  const currentMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  const todayIso = `${currentMonth}-${String(now.getUTCDate()).padStart(2, "0")}`;
   const targetMonth =
     typeof linkData.targetMonth === "string" && linkData.targetMonth
       ? linkData.targetMonth
-      : new Date().toISOString().slice(0, 7);
+      : currentMonth;
 
   const scopedData: Record<string, unknown> = {};
 
@@ -250,14 +253,23 @@ async function evaluateScopedMagicLinkAccess(
   const effectiveScopesToLoad = normalizedRoute ? [normalizedRoute] : allowedScopes;
 
   if (effectiveScopesToLoad.includes("PAYSLIP") && tenantId && workerId) {
-    const payrollSnap = await firestore
-      .collection("payroll")
+    const payrollRecordsSnap = await firestore
+      .collection("payroll_records")
       .where("tenantId", "==", tenantId)
       .where("workerId", "==", workerId)
-      .where("month", "==", targetMonth)
-      .limit(1)
       .get();
-    scopedData.payroll = payrollSnap.empty ? null : payrollSnap.docs[0].data();
+
+    const extractPeriodKey = (docData: Record<string, unknown>): string => {
+      const period = String(docData.payPeriod || docData.month || docData.periodEnd || "");
+      const updatedAt = String(docData.updatedAt || docData.paidAt || "");
+      return `${period}|${updatedAt}`;
+    };
+
+    const records = payrollRecordsSnap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }))
+      .sort((a, b) => extractPeriodKey(b).localeCompare(extractPeriodKey(a)));
+
+    scopedData.payroll = records.length > 0 ? records[0] : null;
   }
 
   if (effectiveScopesToLoad.includes("ATTENDANCE") && tenantId && workerId) {
@@ -267,8 +279,26 @@ async function evaluateScopedMagicLinkAccess(
       .where("workerId", "==", workerId)
       .get();
     scopedData.attendance = attSnap.docs
-      .map((d) => d.data())
-      .filter((rec) => typeof rec.date === "string" && rec.date.startsWith(targetMonth));
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .filter((rec: Record<string, unknown>) =>
+        typeof rec.date === "string" && rec.date.startsWith(currentMonth)
+      );
+  }
+
+  if (effectiveScopesToLoad.includes("SCHEDULE") && tenantId && workerId) {
+    const shiftsSnap = await firestore
+      .collection("shifts")
+      .where("tenantId", "==", tenantId)
+      .where("workerId", "==", workerId)
+      .get();
+    scopedData.shifts = shiftsSnap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .filter((rec: Record<string, unknown>) =>
+        typeof rec.date === "string" && rec.date >= todayIso
+      )
+      .sort((a: Record<string, unknown>, b: Record<string, unknown>) =>
+        String(a.date || "").localeCompare(String(b.date || ""))
+      );
   }
 
   return {
