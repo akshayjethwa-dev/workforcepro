@@ -613,9 +613,9 @@ export const SendMagicLinkModal: React.FC<Props> = ({
           <div className="text-[11px] text-slate-500 bg-slate-50 p-2.5 rounded-xl border border-slate-200 flex items-start gap-2">
             <ShieldCheck size={15} className="text-blue-600 shrink-0 mt-0.5" />
             <div>
-              <p className="font-semibold text-slate-700">Dynamic Scope Enforcement</p>
+              <p className="font-semibold text-slate-700">Server-Signed JWT &amp; Session-Independent Verification</p>
               <p className="text-[10px] text-slate-500 mt-0.5">
-                Scopes are stored in Firestore and verified fresh on every page load (never cached in localStorage). Editing scopes in the worker access panel updates access immediately on the next refresh.
+                Tokens are signed server-side (HS256) and stored by SHA-256 hash in Firestore as the single source of truth. Links remain valid even after you close your browser or log out, track every visit, and can be disabled instantly at any time.
               </p>
             </div>
           </div>

@@ -1768,6 +1768,9 @@ export interface WorkerAccessToken {
   revokedBy?: string;
   revocationReason?: RevocationReason;
   lastUsedAt?: string;
+  lastAccessedAt?: string;
+  accessCount?: number;
+  tokenAlgorithm?: 'HS256';
   flaggedMultiDevice?: boolean;
   flaggedReason?: string;
   deliveryStatus?: 'DELIVERED' | 'FAILED' | 'PENDING';

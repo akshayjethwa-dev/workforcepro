@@ -1,4 +1,4 @@
-import { createHash } from "crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
 import * as admin from "firebase-admin";
 import { HttpsError, onCall, onRequest } from "firebase-functions/v2/https";
 
@@ -16,6 +16,19 @@ export type CanonicalScope =
   | "SALARY_RESTRUCTURE"
   | "POSH_COMPLAINT";
 
+const JWT_ISSUER = "workforce-magic-link";
+const JWT_AUDIENCE = "worker-portal";
+
+/**
+ * Server-side signing secret for HS256 Magic Link JWTs.
+ * Reads MAGIC_LINK_JWT_SECRET from Cloud Functions environment/secrets,
+ * with a cryptographically random ephemeral fallback in local/emulator runs.
+ */
+const MAGIC_LINK_JWT_SECRET =
+  process.env.MAGIC_LINK_JWT_SECRET && process.env.MAGIC_LINK_JWT_SECRET.trim().length >= 16
+    ? process.env.MAGIC_LINK_JWT_SECRET.trim()
+    : randomBytes(32).toString("hex");
+
 const ALLOWED_ORIGINS = new Set<string>([
   "https://workforcepro-saas.web.app",
   "https://app.workforcepro-saas.web.app",
@@ -28,7 +41,27 @@ function isAllowedOrigin(origin?: string): boolean {
   if (!origin) return false;
   if (ALLOWED_ORIGINS.has(origin)) return true;
   // Allow AI Studio preview origins for dev/testing
-  return /^https:\/\/[a-z0-9-]+\.asia-east1\.run\.app$/i.test(origin);
+  return /^https:\/\/[a-z0-9-]+\.(asia-east1|asia-southeast1)\.run\.app$/i.test(origin);
+}
+
+function base64UrlEncode(input: Buffer | string): string {
+  const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
+  return buf.toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function base64UrlDecode(input: string): Buffer {
+  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  return Buffer.from(normalized + "=".repeat(padLen), "base64");
+}
+
+function formatExpiryDateOnly(expiresAtIso: string): string {
+  const expiry = new Date(expiresAtIso);
+  if (Number.isNaN(expiry.getTime())) return expiresAtIso;
+  const day = expiry.getDate();
+  const month = expiry.toLocaleString("en-GB", { month: "short" });
+  const year = expiry.getFullYear();
+  return `${day} ${month} ${year}`;
 }
 
 /**
@@ -98,12 +131,156 @@ export function extractDocumentScopes(data: Record<string, unknown>): CanonicalS
   return single ? [single] : [];
 }
 
+function isJwtFormat(rawToken: string): boolean {
+  const parts = rawToken.trim().split(".");
+  return parts.length === 3 && parts.every((p) => /^[A-Za-z0-9_-]+$/.test(p));
+}
+
 function resolveTokenHash(rawTokenOrHash: string): string {
   const trimmed = rawTokenOrHash.trim();
-  if (trimmed.startsWith("wft_")) {
+  if (trimmed.startsWith("wft_") || isJwtFormat(trimmed)) {
     return createHash("sha256").update(trimmed).digest("hex");
   }
   return trimmed;
+}
+
+interface SignedJwtPayload {
+  jti: string;
+  sub: string;
+  tid: string;
+  scp: CanonicalScope[];
+  iat: number;
+  exp: number;
+  iss: string;
+  aud: string;
+  v: number;
+}
+
+function signServerMagicLinkJwt(params: {
+  tenantId: string;
+  workerId: string;
+  scopes: CanonicalScope[];
+  ttlHours: number;
+}): {
+  token: string;
+  tokenHash: string;
+  issuedAt: string;
+  expiresAt: string;
+  claims: SignedJwtPayload;
+} {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const clampedTtl = Math.max(1, Math.min(720, Math.round(params.ttlHours)));
+  const expSec = nowSec + clampedTtl * 3600;
+
+  const header = { alg: "HS256", typ: "JWT" };
+  const claims: SignedJwtPayload = {
+    jti: randomBytes(16).toString("hex"),
+    sub: params.workerId,
+    tid: params.tenantId,
+    scp: params.scopes,
+    iat: nowSec,
+    exp: expSec,
+    iss: JWT_ISSUER,
+    aud: JWT_AUDIENCE,
+    v: 1,
+  };
+
+  const encodedHeader = base64UrlEncode(JSON.stringify(header));
+  const encodedPayload = base64UrlEncode(JSON.stringify(claims));
+  const signingInput = `${encodedHeader}.${encodedPayload}`;
+  const signature = createHmac("sha256", MAGIC_LINK_JWT_SECRET)
+    .update(signingInput, "utf8")
+    .digest();
+  const token = `${signingInput}.${base64UrlEncode(signature)}`;
+  const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
+
+  return {
+    token,
+    tokenHash,
+    issuedAt: new Date(nowSec * 1000).toISOString(),
+    expiresAt: new Date(expSec * 1000).toISOString(),
+    claims,
+  };
+}
+
+function verifyServerMagicLinkJwt(rawToken: string): {
+  validSignature: boolean;
+  tokenHash: string;
+  claims?: SignedJwtPayload;
+  errorCode?: string;
+  message?: string;
+} {
+  const trimmed = rawToken.trim();
+  const tokenHash = createHash("sha256").update(trimmed, "utf8").digest("hex");
+
+  if (!isJwtFormat(trimmed)) {
+    return {
+      validSignature: false,
+      tokenHash,
+      errorCode: "INVALID_SIGNATURE",
+      message: "Invalid or forged magic link token.",
+    };
+  }
+
+  const [encodedHeader, encodedPayload, encodedSig] = trimmed.split(".");
+  let header: Record<string, unknown>;
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(base64UrlDecode(encodedHeader).toString("utf8"));
+    payload = JSON.parse(base64UrlDecode(encodedPayload).toString("utf8"));
+  } catch {
+    return {
+      validSignature: false,
+      tokenHash,
+      errorCode: "INVALID_SIGNATURE",
+      message: "Malformed magic link token.",
+    };
+  }
+
+  if (header.alg !== "HS256" || header.typ !== "JWT") {
+    return {
+      validSignature: false,
+      tokenHash,
+      errorCode: "INVALID_SIGNATURE",
+      message: "Unsupported magic link token algorithm.",
+    };
+  }
+
+  const signingInput = `${encodedHeader}.${encodedPayload}`;
+  const expectedSig = createHmac("sha256", MAGIC_LINK_JWT_SECRET)
+    .update(signingInput, "utf8")
+    .digest();
+  const providedSig = base64UrlDecode(encodedSig);
+
+  if (providedSig.length !== expectedSig.length || !timingSafeEqual(providedSig, expectedSig)) {
+    return {
+      validSignature: false,
+      tokenHash,
+      errorCode: "INVALID_SIGNATURE",
+      message: "Invalid or forged magic link token.",
+    };
+  }
+
+  if (
+    payload.iss !== JWT_ISSUER ||
+    payload.aud !== JWT_AUDIENCE ||
+    typeof payload.sub !== "string" ||
+    typeof payload.tid !== "string" ||
+    typeof payload.exp !== "number"
+  ) {
+    return {
+      validSignature: false,
+      tokenHash,
+      errorCode: "INVALID_SIGNATURE",
+      message: "Magic link token claims are invalid.",
+    };
+  }
+
+  return {
+    validSignature: true,
+    tokenHash,
+    claims: payload as unknown as SignedJwtPayload,
+  };
 }
 
 async function logScopeDenial(params: {
@@ -150,7 +327,7 @@ async function evaluateScopedMagicLinkAccess(
   rawToken: string,
   requestedRoute?: string | null,
 ): Promise<ScopedVerificationOutcome> {
-  if (!rawToken || typeof rawToken !== "string" || rawToken.trim().length > 256) {
+  if (!rawToken || typeof rawToken !== "string" || rawToken.trim().length > 2048) {
     return {
       httpStatus: 400,
       ok: false,
@@ -159,8 +336,33 @@ async function evaluateScopedMagicLinkAccess(
     };
   }
 
+  // Verify server-side HS256 JWT signature before Firestore lookup
+  const jwtCheck = verifyServerMagicLinkJwt(rawToken);
+  if (!jwtCheck.validSignature) {
+    return {
+      httpStatus: 401,
+      ok: false,
+      errorCode: jwtCheck.errorCode || "INVALID_SIGNATURE",
+      message: jwtCheck.message || "Invalid or forged magic link token.",
+    };
+  }
+
   const tokenHash = resolveTokenHash(rawToken);
-  const docSnap = await firestore.collection("magicLinks").doc(tokenHash).get();
+  let docRef = firestore.collection("magicLinks").doc(tokenHash);
+  let docSnap = await docRef.get();
+
+  // Fallback query by tokenHash field if document ID differs
+  if (!docSnap.exists) {
+    const querySnap = await firestore
+      .collection("magicLinks")
+      .where("tokenHash", "==", tokenHash)
+      .limit(1)
+      .get();
+    if (!querySnap.empty) {
+      docSnap = querySnap.docs[0];
+      docRef = docSnap.ref;
+    }
+  }
 
   if (!docSnap.exists) {
     return {
@@ -173,15 +375,17 @@ async function evaluateScopedMagicLinkAccess(
 
   const linkData = (docSnap.data() || {}) as Record<string, unknown>;
 
-  if (Boolean(linkData.revoked)) {
+  // Validate revoked / revokedAt from Firestore (single source of truth)
+  if (Boolean(linkData.revoked) || Boolean(linkData.revokedAt)) {
     return {
       httpStatus: 403,
       ok: false,
       errorCode: "REVOKED",
-      message: `This link has been revoked (${String(linkData.revocationReason || "access revoked by manager")}).`,
+      message: "This link has been disabled.",
     };
   }
 
+  // Validate expiresAt from Firestore (single source of truth)
   if (typeof linkData.expiresAt === "string") {
     const expiry = new Date(linkData.expiresAt);
     if (!Number.isNaN(expiry.getTime()) && Date.now() > expiry.getTime()) {
@@ -189,7 +393,7 @@ async function evaluateScopedMagicLinkAccess(
         httpStatus: 410,
         ok: false,
         errorCode: "EXPIRED",
-        message: "This magic link has expired. Please ask your manager for a new one.",
+        message: `This link expired on ${formatExpiryDateOnly(linkData.expiresAt)}. Ask your manager for a new one.`,
       };
     }
   }
@@ -235,6 +439,20 @@ async function evaluateScopedMagicLinkAccess(
         message: `403 Forbidden: This magic link does not permit access to ${normalizedRoute || requestedRoute}.`,
       };
     }
+  }
+
+  // Update lastAccessedAt and atomically increment accessCount in Firestore
+  const nowIso = new Date().toISOString();
+  const prevCount = typeof linkData.accessCount === "number" ? linkData.accessCount : 0;
+  try {
+    await docRef.update({
+      lastAccessedAt: nowIso,
+      lastUsedAt: nowIso,
+      accessCount: admin.firestore.FieldValue.increment(1),
+      updatedAt: nowIso,
+    });
+  } catch {
+    // Non-fatal if concurrent write fails; continue serving verified worker data
   }
 
   const tenantId = String(linkData.tenantId || "");
@@ -316,15 +534,97 @@ async function evaluateScopedMagicLinkAccess(
       shiftId: linkData.shiftId,
       expiresAt: linkData.expiresAt,
       ttlHours: linkData.ttlHours,
+      lastAccessedAt: nowIso,
+      accessCount: prevCount + 1,
     },
     data: scopedData,
   };
 }
 
 /**
- * HTTP endpoint enforcing scope-based access control for Worker Magic Links.
- * Supports GET/POST with query params `token` & `route` (or path `/:token/:route`).
- * Returns HTTP 403 Forbidden whenever the requested section is not in the Firestore `scopes` array.
+ * Callable Cloud Function for server-side HS256 JWT magic link token issuance.
+ * Requires authenticated manager session (`request.auth`).
+ */
+export const issueMagicLinkToken = onCall(async (request) => {
+  if (!request.auth) {
+    throw new HttpsError("unauthenticated", "Manager authentication is required to issue magic links.");
+  }
+
+  const data = (request.data || {}) as {
+    tenantId?: string;
+    workerId?: string;
+    scopes?: string[];
+    scope?: string;
+    ttlHours?: number;
+  };
+
+  const tenantId = typeof data.tenantId === "string" ? data.tenantId.trim() : "";
+  const workerId = typeof data.workerId === "string" ? data.workerId.trim() : "";
+  const ttlHours = typeof data.ttlHours === "number" && Number.isFinite(data.ttlHours) ? data.ttlHours : 72;
+
+  if (!tenantId || !workerId) {
+    throw new HttpsError("invalid-argument", "tenantId and workerId are required.");
+  }
+
+  const rawScopes = Array.isArray(data.scopes) ? data.scopes : data.scope ? [data.scope] : [];
+  const normalizedScopes: CanonicalScope[] = [];
+  for (const s of rawScopes) {
+    const norm = normalizeServerScope(s);
+    if (norm && !normalizedScopes.includes(norm)) {
+      normalizedScopes.push(norm);
+    }
+  }
+  if (normalizedScopes.length === 0) {
+    throw new HttpsError("invalid-argument", "At least one valid scope is required.");
+  }
+
+  const signed = signServerMagicLinkJwt({
+    tenantId,
+    workerId,
+    scopes: normalizedScopes,
+    ttlHours,
+  });
+
+  return {
+    ok: true,
+    token: signed.token,
+    tokenHash: signed.tokenHash,
+    algorithm: "HS256",
+    issuedAt: signed.issuedAt,
+    expiresAt: signed.expiresAt,
+    ttlHours: Math.max(1, Math.min(720, Math.round(ttlHours))),
+    scopes: normalizedScopes,
+  };
+});
+
+/**
+ * Callable Cloud Function for session-independent JWT signature verification.
+ */
+export const verifyMagicLinkToken = onCall(async (request) => {
+  const data = (request.data || {}) as { token?: string };
+  const token = typeof data.token === "string" ? data.token.trim() : "";
+  if (!token || token.length > 2048) {
+    throw new HttpsError("invalid-argument", "Invalid or missing magic link token.");
+  }
+
+  const result = verifyServerMagicLinkJwt(token);
+  if (!result.validSignature) {
+    throw new HttpsError("permission-denied", result.message || "Invalid or forged magic link token.", {
+      errorCode: result.errorCode || "INVALID_SIGNATURE",
+    });
+  }
+
+  return {
+    ok: true,
+    validSignature: true,
+    tokenHash: result.tokenHash,
+    algorithm: "HS256",
+    claims: result.claims,
+  };
+});
+
+/**
+ * HTTP endpoint enforcing server-signed JWT and scope-based access control for Worker Magic Links.
  */
 export const magicLinkScopedApi = onRequest(async (req, res) => {
   const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
@@ -373,7 +673,7 @@ export const magicLinkScopedApi = onRequest(async (req, res) => {
       httpStatus: 500,
       ok: false,
       errorCode: "INTERNAL_ERROR",
-      message: "Unable to verify magic link permissions.",
+      message: "Unable to verify link. Please check your connection.",
     });
   }
 });
@@ -390,7 +690,7 @@ export const verifyMagicLinkScopeAccess = onCall(async (request) => {
   );
 
   if (!outcome.ok) {
-    if (outcome.httpStatus === 403) {
+    if (outcome.httpStatus === 401 || outcome.httpStatus === 403) {
       throw new HttpsError("permission-denied", outcome.message || "403 Forbidden", outcome);
     }
     if (outcome.httpStatus === 404) {

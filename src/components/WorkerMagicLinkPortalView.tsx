@@ -23,6 +23,8 @@ import {
   normalizeMagicLinkScopes,
   routeSegmentToMagicLinkScope,
   formatScopesList,
+  formatExactExpiryDate,
+  CachedWorkerPortalSnapshot,
 } from '../services/magicLinkService';
 import {
   workerPortalDataService,
@@ -382,16 +384,19 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
   const [workerNote, setWorkerNote] = useState<string>('');
   const [submittingConsent, setSubmittingConsent] = useState<boolean>(false);
   const [isFlaggedMultiDevice, setIsFlaggedMultiDevice] = useState<boolean>(false);
+  const [isCachedOffline, setIsCachedOffline] = useState<boolean>(false);
+  const [cachedAtIso, setCachedAtIso] = useState<string | null>(null);
   const [showPwaPrompt, setShowPwaPrompt] = useState<boolean>(true);
   const [isPrinting, setIsPrinting] = useState<boolean>(false);
   const [isRevokedGracefully, setIsRevokedGracefully] = useState<boolean>(false);
-  const [revokedOverlayMessage, setRevokedOverlayMessage] = useState<string>('This link has expired. Contact your manager.');
+  const [revokedOverlayMessage, setRevokedOverlayMessage] = useState<string>('This link has been disabled.');
   const [sendingRenewal, setSendingRenewal] = useState<boolean>(false);
   const [renewalSent, setRenewalSent] = useState<boolean>(false);
 
   const payslipRef = useRef<HTMLDivElement>(null);
   const activeAttemptIdRef = useRef<number>(0);
   const activeDataAttemptIdRef = useRef<number>(0);
+  const hydratedFromOfflineSnapshotRef = useRef<boolean>(false);
 
   // Authoritative scopes for this verified link (never cached in localStorage)
   const allowedScopes = useMemo<CanonicalMagicLinkScope[]>(() => {
@@ -423,7 +428,12 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
           setUpcomingShifts([]);
           return;
         }
-        setRevokedOverlayMessage(st.error || 'This link has expired. Contact your manager.');
+        setRevokedOverlayMessage(
+          st.error ||
+            (st.errorCode === 'REVOKED'
+              ? 'This link has been disabled.'
+              : 'This link has expired. Ask your manager for a new one.')
+        );
         setIsRevokedGracefully(true);
         return;
       }
@@ -466,7 +476,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
     const timeoutId = setTimeout(() => {
       if (activeAttemptIdRef.current !== attemptId) return;
       activeAttemptIdRef.current += 1;
-      setError('Network error. Please check your connection.');
+      setError('Unable to verify link. Please check your connection.');
       setErrorCode('NETWORK_TIMEOUT');
       setErrorHttpStatus(503);
       setCanRetryVerify(true);
@@ -485,6 +495,9 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
       setErrorExpiresAt(null);
       setErrorTokenMeta(null);
       setCanRetryVerify(false);
+      setIsCachedOffline(false);
+      setCachedAtIso(null);
+      hydratedFromOfflineSnapshotRef.current = false;
       setPayroll(null);
       setPayrollHistory([]);
       setFnfRecord(null);
@@ -535,6 +548,42 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
         setTokenRecord({ ...tRecord, scopes: verifiedScopes, scope: verifiedScopes[0] });
         setIsFlaggedMultiDevice(verification.isFlagged || false);
 
+        // If verified offline against a previously cached real portal snapshot, hydrate directly (no dummy data)
+        if (verification.isCachedOffline) {
+          setIsCachedOffline(true);
+          setCachedAtIso(verification.cachedAt || verification.cachedPortalSnapshot?.cachedAt || null);
+          const snap = verification.cachedPortalSnapshot;
+          if (snap) {
+            hydratedFromOfflineSnapshotRef.current = true;
+            if (snap.worker) {
+              setWorker(snap.worker as Worker);
+              setHasVerifiedWorkerDoc(true);
+            }
+            if (snap.tenantBranding) {
+              setTenantBranding(snap.tenantBranding);
+            }
+            if (snap.orgSettings) {
+              setOrgSettings(snap.orgSettings as OrgSettings);
+            }
+            if (verifiedScopes.includes('PAYSLIP')) {
+              setPayroll((snap.payroll as MonthlyPayroll) || null);
+              setPayrollHistory(Array.isArray(snap.payrollHistory) ? (snap.payrollHistory as MonthlyPayroll[]) : []);
+              setFnfRecord((snap.fnfRecord as FnfSettlementRecord) || null);
+              setOffCycleFnfPayrolls(
+                Array.isArray(snap.offCycleFnfPayrolls) ? (snap.offCycleFnfPayrolls as MonthlyPayroll[]) : []
+              );
+            }
+            if (verifiedScopes.includes('ATTENDANCE') || verifiedScopes.includes('PAYSLIP')) {
+              setAttendance(Array.isArray(snap.attendance) ? (snap.attendance as AttendanceRecord[]) : []);
+              if (snap.attendanceMonth) setAttendanceMonth(snap.attendanceMonth);
+            }
+            if (verifiedScopes.includes('SCHEDULE')) {
+              setUpcomingShifts(Array.isArray(snap.upcomingShifts) ? (snap.upcomingShifts as WorkerShiftRecord[]) : []);
+              if (snap.scheduleFromDate) setScheduleFromDate(snap.scheduleFromDate);
+            }
+          }
+        }
+
         // Select requested permitted tab or first permitted scope
         const normalizedReq = routeSegmentToMagicLinkScope(requestedRoute);
         const initialTab =
@@ -558,8 +607,8 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
           msg.includes('timed out') || msg.includes('timeout') || msg.includes('network') || msg.includes('offline');
         setError(
           isNetTimeout
-            ? 'Network error. Please check your connection.'
-            : err?.message || 'Unable to verify link. Please try again.'
+            ? 'Unable to verify link. Please check your connection.'
+            : err?.message || 'Unable to verify link. Please check your connection.'
         );
         setErrorCode(isNetTimeout ? 'NETWORK_TIMEOUT' : 'FIRESTORE_READ_ERROR');
         setCanRetryVerify(true);
@@ -585,8 +634,22 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
       return;
     }
 
+    // If verified from an offline cached snapshot and device is still offline on initial load,
+    // keep the real cached snapshot intact without overwriting it with network errors.
+    if (
+      hydratedFromOfflineSnapshotRef.current &&
+      dataRefreshCount === 0 &&
+      typeof navigator !== 'undefined' &&
+      !navigator.onLine
+    ) {
+      setPayslipLoading(false);
+      setAttendanceLoading(false);
+      setScheduleLoading(false);
+      return;
+    }
+
     const dataAttemptId = ++activeDataAttemptIdRef.current;
-    const { tenantId, workerId, workerName, workerPhone, shiftId } = tokenRecord;
+    const { tenantId, workerId, workerName, workerPhone, shiftId, tokenHash } = tokenRecord;
     const canAccessPayslip = allowedScopes.includes('PAYSLIP');
     const canAccessAttendance = allowedScopes.includes('ATTENDANCE');
     const canAccessSchedule = allowedScopes.includes('SCHEDULE');
@@ -610,6 +673,20 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
       setScheduleError(null);
     }
 
+    // Collect real fetched results so we can save a verified offline cache snapshot
+    let fetchedWorkerSnapshot: Worker | null = null;
+    let fetchedBrandingSnapshot: { appName: string; primaryColor: string; logoUrl?: string } | null = null;
+    let fetchedOrgSettingsSnapshot: OrgSettings | null = null;
+    let fetchedPayrollSnapshot: MonthlyPayroll | null = null;
+    let fetchedPayrollHistorySnapshot: MonthlyPayroll[] = [];
+    let fetchedFnfSnapshot: FnfSettlementRecord | null = null;
+    let fetchedOffCycleFnfSnapshot: MonthlyPayroll[] = [];
+    let fetchedAttendanceSnapshot: AttendanceRecord[] = [];
+    let fetchedAttendanceMonthSnapshot = currentMonthIso;
+    let fetchedShiftsSnapshot: WorkerShiftRecord[] = [];
+    let fetchedScheduleFromDateSnapshot = todayIso;
+    let hadOnlineDataSuccess = false;
+
     // 1. Worker profile & tenant branding / settings from Firestore
     const loadIdentityAndSettings = async () => {
       const [fetchedWorker, tenantCtx] = await Promise.all([
@@ -621,7 +698,9 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
       if (fetchedWorker) {
         setWorker(fetchedWorker);
         setHasVerifiedWorkerDoc(true);
-      } else {
+        fetchedWorkerSnapshot = fetchedWorker;
+        hadOnlineDataSuccess = true;
+      } else if (!hydratedFromOfflineSnapshotRef.current) {
         setHasVerifiedWorkerDoc(false);
         // Minimal identity metadata derived strictly from the verified MagicLink document (no fabricated wages)
         setWorker({
@@ -649,8 +728,13 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
 
       if (tenantCtx.branding) {
         setTenantBranding(tenantCtx.branding);
+        fetchedBrandingSnapshot = tenantCtx.branding;
+        hadOnlineDataSuccess = true;
       }
-      setOrgSettings(tenantCtx.orgSettings);
+      if (tenantCtx.orgSettings) {
+        setOrgSettings(tenantCtx.orgSettings);
+        fetchedOrgSettingsSnapshot = tenantCtx.orgSettings;
+      }
     };
 
     // 2. Payslip: Query `payroll_records` for the latest pay period matching workerId & tenantId
@@ -666,21 +750,33 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
         setFnfRecord(fnfResult.fnfRecord);
         setOffCycleFnfPayrolls(fnfResult.offCyclePayrolls);
         setPayrollHistory(payslipResult.history);
+        fetchedFnfSnapshot = fnfResult.fnfRecord;
+        fetchedOffCycleFnfSnapshot = fnfResult.offCyclePayrolls;
+        fetchedPayrollHistorySnapshot = payslipResult.history;
 
         if (payslipResult.error) {
           setPayslipError(payslipResult.error);
-          setPayroll(null);
+          if (!hydratedFromOfflineSnapshotRef.current) {
+            setPayroll(null);
+          }
         } else if (payslipResult.latest) {
           setPayroll(payslipResult.latest);
+          fetchedPayrollSnapshot = payslipResult.latest;
+          hadOnlineDataSuccess = true;
         } else if (fnfResult.offCyclePayrolls.length > 0) {
           setPayroll(fnfResult.offCyclePayrolls[0]);
+          fetchedPayrollSnapshot = fnfResult.offCyclePayrolls[0];
+          hadOnlineDataSuccess = true;
         } else {
           setPayroll(null);
+          hadOnlineDataSuccess = true;
         }
       } catch (err: any) {
         if (activeDataAttemptIdRef.current !== dataAttemptId) return;
         setPayslipError(err?.message || 'Unable to load payslip records.');
-        setPayroll(null);
+        if (!hydratedFromOfflineSnapshotRef.current) {
+          setPayroll(null);
+        }
       } finally {
         if (activeDataAttemptIdRef.current === dataAttemptId) {
           setPayslipLoading(false);
@@ -700,14 +796,20 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
         if (activeDataAttemptIdRef.current !== dataAttemptId) return;
 
         setAttendanceMonth(attResult.month);
-        setAttendance(attResult.records);
+        fetchedAttendanceMonthSnapshot = attResult.month;
         if (attResult.error) {
           setAttendanceError(attResult.error);
+        } else {
+          setAttendance(attResult.records);
+          fetchedAttendanceSnapshot = attResult.records;
+          hadOnlineDataSuccess = true;
         }
       } catch (err: any) {
         if (activeDataAttemptIdRef.current !== dataAttemptId) return;
         setAttendanceError(err?.message || 'Unable to load attendance logs.');
-        setAttendance([]);
+        if (!hydratedFromOfflineSnapshotRef.current) {
+          setAttendance([]);
+        }
       } finally {
         if (activeDataAttemptIdRef.current === dataAttemptId) {
           setAttendanceLoading(false);
@@ -727,14 +829,20 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
         if (activeDataAttemptIdRef.current !== dataAttemptId) return;
 
         setScheduleFromDate(shiftResult.fromDate);
-        setUpcomingShifts(shiftResult.shifts);
+        fetchedScheduleFromDateSnapshot = shiftResult.fromDate;
         if (shiftResult.error) {
           setScheduleError(shiftResult.error);
+        } else {
+          setUpcomingShifts(shiftResult.shifts);
+          fetchedShiftsSnapshot = shiftResult.shifts;
+          hadOnlineDataSuccess = true;
         }
       } catch (err: any) {
         if (activeDataAttemptIdRef.current !== dataAttemptId) return;
         setScheduleError(err?.message || 'Unable to load upcoming shifts.');
-        setUpcomingShifts([]);
+        if (!hydratedFromOfflineSnapshotRef.current) {
+          setUpcomingShifts([]);
+        }
       } finally {
         if (activeDataAttemptIdRef.current === dataAttemptId) {
           setScheduleLoading(false);
@@ -759,7 +867,35 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
       loadAttendance(),
       loadSchedule(),
       loadPoshWorkers(),
-    ]);
+    ]).then(() => {
+      if (activeDataAttemptIdRef.current !== dataAttemptId) return;
+      // Save real Firestore-loaded data as an offline cache snapshot for this verified tokenHash
+      if (hadOnlineDataSuccess && tokenHash) {
+        const snapshot: CachedWorkerPortalSnapshot = {
+          cachedAt: new Date().toISOString(),
+          tokenHash,
+          tenantId,
+          workerId,
+          allowedScopes,
+          worker: fetchedWorkerSnapshot,
+          tenantBranding: fetchedBrandingSnapshot,
+          orgSettings: fetchedOrgSettingsSnapshot,
+          payroll: canAccessPayslip ? fetchedPayrollSnapshot : null,
+          payrollHistory: canAccessPayslip ? fetchedPayrollHistorySnapshot : [],
+          fnfRecord: canAccessPayslip ? fetchedFnfSnapshot : null,
+          offCycleFnfPayrolls: canAccessPayslip ? fetchedOffCycleFnfSnapshot : [],
+          attendance: canAccessAttendance || canAccessPayslip ? fetchedAttendanceSnapshot : [],
+          attendanceMonth: fetchedAttendanceMonthSnapshot,
+          upcomingShifts: canAccessSchedule ? fetchedShiftsSnapshot : [],
+          scheduleFromDate: fetchedScheduleFromDateSnapshot,
+        };
+        magicLinkService.saveVerifiedPortalCache(tokenHash, snapshot);
+        if (isCachedOffline && typeof navigator !== 'undefined' && navigator.onLine) {
+          setIsCachedOffline(false);
+          setCachedAtIso(null);
+        }
+      }
+    });
 
     return () => {
       activeDataAttemptIdRef.current += 1;
@@ -770,6 +906,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
     tokenRecord?.workerName,
     tokenRecord?.workerPhone,
     tokenRecord?.shiftId,
+    tokenRecord?.tokenHash,
     allowedScopesKey,
     dataRefreshCount,
   ]);
@@ -782,7 +919,12 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
       st.errorCode !== 'FIRESTORE_READ_ERROR' &&
       st.errorCode !== 'NETWORK_TIMEOUT'
     ) {
-      setRevokedOverlayMessage(st.error || 'This link has expired. Contact your manager.');
+      setRevokedOverlayMessage(
+        st.error ||
+          (st.errorCode === 'REVOKED'
+            ? 'This link has been disabled.'
+            : 'This link has expired. Ask your manager for a new one.')
+      );
       setIsRevokedGracefully(true);
       return;
     }
@@ -864,12 +1006,13 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
     }
   };
 
-  // Render Error / Inactive / Expired / Revoked / 403 Forbidden / Empty Scope / Network Timeout View
+  // Render Error / Inactive / Expired / Revoked / Forged / 403 Forbidden / Empty Scope / Network Timeout View
   if (error || !tokenRecord || allowedScopes.length === 0) {
     const isNetworkTimeout = errorCode === 'NETWORK_TIMEOUT';
     const isReadFailure = isNetworkTimeout || errorCode === 'FIRESTORE_READ_ERROR' || canRetryVerify;
     const isRevokedError = errorCode === 'REVOKED';
     const isExpiredError = errorCode === 'EXPIRED';
+    const isInvalidSignatureError = errorCode === 'INVALID_SIGNATURE';
     const isEmptyScopeError = errorCode === 'EMPTY_SCOPE' || (!error && tokenRecord && allowedScopes.length === 0);
     const isForbiddenScopeError = errorCode === 'FORBIDDEN_SCOPE';
 
@@ -877,28 +1020,29 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
       ? 'No Permissions Assigned'
       : isForbiddenScopeError
       ? '403 Forbidden — Access Restricted'
-      : isNetworkTimeout
-      ? 'Connection Timed Out'
-      : isReadFailure
+      : isInvalidSignatureError
+      ? 'Invalid or Forged Link'
+      : isRevokedError
+      ? 'Link Disabled'
+      : isExpiredError
+      ? 'Link Expired'
+      : isNetworkTimeout || isReadFailure
       ? 'Unable to Verify Link'
       : 'Link Inactive or Expired';
 
     const displayMessage = isEmptyScopeError
       ? 'This link has no permissions. Please contact your manager.'
       : error ||
-        (isNetworkTimeout
-          ? 'Network error. Please check your connection.'
+        (isRevokedError
+          ? 'This link has been disabled.'
+          : isExpiredError && errorExpiresAt
+          ? `This link expired on ${formatExactExpiryDate(errorExpiresAt)}. Ask your manager for a new one.`
+          : isNetworkTimeout || isReadFailure
+          ? 'Unable to verify link. Please check your connection.'
           : 'This magic link has expired or reached its maximum validity window.');
 
     const formattedExactErrorExpiry = errorExpiresAt
-      ? new Date(errorExpiresAt).toLocaleString('en-IN', {
-          day: 'numeric',
-          month: 'short',
-          year: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: true,
-        })
+      ? formatExactExpiryDate(errorExpiresAt)
       : null;
 
     return (
@@ -1187,6 +1331,41 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
           </div>
         </div>
       </div>
+
+      {/* OFFLINE CACHED SNAPSHOT NOTICE (ONLY REAL PREVIOUSLY VERIFIED DATA — NEVER DUMMY DATA) */}
+      {isCachedOffline && (
+        <div className="max-w-3xl mx-auto px-4 mt-3 w-full print:hidden">
+          <div className="p-3 bg-blue-50 border border-blue-200 rounded-2xl flex items-start justify-between gap-2.5 text-blue-900 text-xs">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle size={16} className="text-blue-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-blue-900">Offline Mode — Showing Cached Version</p>
+                <p className="text-[11px] text-blue-800 mt-0.5">
+                  Firestore is currently unreachable. Displaying your last verified portal snapshot
+                  {cachedAtIso
+                    ? ` saved on ${new Date(cachedAtIso).toLocaleString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}`
+                    : ''}
+                  . Reconnect and tap Retry to re-verify live data.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRetryCount((c) => c + 1)}
+              className="px-2.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px] shrink-0 flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw size={12} />
+              <span>Reconnect</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* SECURITY ANOMALY WARNING (EDGE CASE 2: MULTI-DEVICE DETECTED) */}
       {isFlaggedMultiDevice && (

@@ -427,6 +427,12 @@ export const WorkerAccessModal: React.FC<Props> = ({
                             <span className="text-xs font-semibold text-slate-600 ml-1">
                               via <strong className="text-slate-900">{tok.channel}</strong>
                             </span>
+                            {tok.tokenAlgorithm === 'HS256' && (
+                              <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 font-mono font-bold text-[10px] border border-emerald-200 flex items-center gap-1">
+                                <ShieldCheck size={10} />
+                                <span>JWT Signed</span>
+                              </span>
+                            )}
                             {tok.flaggedMultiDevice && (
                               <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-[10px] flex items-center gap-1">
                                 <AlertTriangle size={11} />
@@ -526,7 +532,7 @@ export const WorkerAccessModal: React.FC<Props> = ({
                           </div>
                         )}
 
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 font-mono">
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 font-mono">
                           <div>
                             <span className="text-slate-400 block text-[10px]">Issued At</span>
                             <span>{new Date(tok.issuedAt).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
@@ -536,16 +542,22 @@ export const WorkerAccessModal: React.FC<Props> = ({
                             <span className="font-bold text-slate-900">{expiresHours} hours</span>
                           </div>
                           <div>
+                            <span className="text-slate-400 block text-[10px]">Access Count</span>
+                            <span className="font-bold text-slate-900">
+                              {typeof tok.accessCount === 'number' ? tok.accessCount : tok.accessLog?.length || 0} opens
+                            </span>
+                          </div>
+                          <div>
                             <span className="text-slate-400 block text-[10px]">Distinct Devices</span>
                             <span className={distinctDevices > 2 ? 'text-rose-600 font-bold' : ''}>
                               {distinctDevices} device{distinctDevices !== 1 ? 's' : ''}
                             </span>
                           </div>
                           <div>
-                            <span className="text-slate-400 block text-[10px]">Last Used</span>
+                            <span className="text-slate-400 block text-[10px]">Last Accessed</span>
                             <span>
-                              {tok.lastUsedAt 
-                                ? new Date(tok.lastUsedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) 
+                              {(tok.lastAccessedAt || tok.lastUsedAt)
+                                ? new Date(tok.lastAccessedAt || tok.lastUsedAt!).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                                 : 'Never opened'}
                             </span>
                           </div>
@@ -1025,7 +1037,7 @@ export const WorkerAccessModal: React.FC<Props> = ({
             </div>
 
             <p className="text-[11px] text-slate-500 bg-slate-50 p-2.5 rounded-xl border border-slate-200">
-              The worker's browser will immediately reject further requests and display an expired notice.
+              The worker&apos;s next page load will immediately display &quot;This link has been disabled.&quot; and block access across all devices.
             </p>
 
             <div className="flex items-center justify-end gap-2 pt-2">

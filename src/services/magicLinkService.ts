@@ -23,8 +23,11 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  increment,
+  limit,
   query,
   setDoc,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
@@ -62,8 +65,10 @@ export const MAGIC_LINK_DOMAIN_PRESETS = [
 const STORAGE_KEY = 'workforce_magic_tokens';
 const BOUND_DEVICES_KEY = 'workforce_bound_devices';
 const MAGIC_LINK_BASE_URL_KEY = 'workforce_magic_link_base_url';
+const VERIFIED_PORTAL_CACHE_PREFIX = 'workforce_magic_portal_cache_v1_';
 const MAX_ACCESS_LOG_ENTRIES = 100;
 const FIRESTORE_OP_TIMEOUT_MS = 6000;
+const SERVER_API_TIMEOUT_MS = 6000;
 
 /**
  * Session-only in-memory scope map (NOT persisted to localStorage).
@@ -435,6 +440,9 @@ export interface FirestoreMagicLinkDocument {
   revokedBy?: string;
   revocationReason?: RevocationReason;
   lastUsedAt?: string;
+  lastAccessedAt?: string;
+  accessCount: number;
+  tokenAlgorithm?: 'HS256';
   accessLog: DeviceAccessEntry[];
   flaggedMultiDevice?: boolean;
   flaggedReason?: string;
@@ -442,6 +450,243 @@ export interface FirestoreMagicLinkDocument {
   restructureSummary?: MagicLinkRestructureSummary;
   updatedAt: string;
 }
+
+export interface CachedWorkerPortalSnapshot {
+  tokenHash: string;
+  tenantId?: string;
+  workerId?: string;
+  cachedAt: string;
+  allowedScopes: CanonicalMagicLinkScope[];
+  worker?: Worker | null;
+  hasVerifiedWorkerDoc?: boolean;
+  tenantBranding?: { appName: string; primaryColor: string; logoUrl?: string } | null;
+  orgSettings?: Record<string, any> | null;
+  payroll?: Record<string, any> | null;
+  payrollHistory?: Record<string, any>[];
+  fnfRecord?: Record<string, any> | null;
+  offCycleFnfPayrolls?: Record<string, any>[];
+  attendance?: Record<string, any>[];
+  attendanceMonth?: string;
+  upcomingShifts?: Record<string, any>[];
+  scheduleFromDate?: string;
+}
+
+const isJwtBearerToken = (value?: string | null): boolean => {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  const parts = trimmed.split('.');
+  return parts.length === 3 && parts.every((part) => /^[A-Za-z0-9_-]+$/.test(part));
+};
+
+const isRawBearerToken = (value?: string | null): boolean => {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.startsWith('wft_') || isJwtBearerToken(trimmed);
+};
+
+const getMagicLinkApiBaseUrl = (): string => {
+  const envUrl = (import.meta as any)?.env?.VITE_MAGIC_LINK_API_BASE;
+  if (typeof envUrl === 'string' && envUrl.trim()) {
+    return envUrl.trim().replace(/\/+$/, '');
+  }
+  return '';
+};
+
+interface ServerSignResponse {
+  ok: boolean;
+  token: string;
+  tokenHash: string;
+  algorithm: 'HS256';
+  issuedAt: string;
+  expiresAt: string;
+  ttlHours: number;
+  scopes: CanonicalMagicLinkScope[];
+  message?: string;
+}
+
+interface ServerVerifyOutcome {
+  status: 'VALID' | 'INVALID' | 'UNREACHABLE';
+  tokenHash?: string;
+  isExpired?: boolean;
+  expiresAt?: string;
+  errorCode?: string;
+  message?: string;
+  claims?: {
+    sub: string;
+    tid: string;
+    scp: CanonicalMagicLinkScope[];
+    iat: number;
+    exp: number;
+    jti?: string;
+  };
+}
+
+/**
+ * Requests a server-signed HS256 JWT magic link token from the backend.
+ * The client NEVER generates or signs tokens locally.
+ */
+const requestServerSignedMagicLinkToken = async (params: {
+  tenantId: string;
+  workerId: string;
+  scopes: CanonicalMagicLinkScope[];
+  ttlHours: number;
+  issuedBy: string;
+}): Promise<ServerSignResponse> => {
+  if (!isDeviceOnline()) {
+    throw new Error('Unable to generate a signed magic link while offline. Please reconnect and try again.');
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'WorkForce-Client',
+  };
+
+  try {
+    if (auth.currentUser) {
+      const idToken = await auth.currentUser.getIdToken();
+      if (idToken) {
+        headers.Authorization = `Bearer ${idToken}`;
+      }
+    }
+  } catch (err) {
+    console.warn('[MagicLinkService] Failed to attach Firebase ID token for signing request:', err);
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SERVER_API_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(`${getMagicLinkApiBaseUrl()}/api/magic-links/sign`, {
+      method: 'POST',
+      headers,
+      cache: 'no-store',
+      signal: controller.signal,
+      body: JSON.stringify({
+        tenantId: params.tenantId,
+        workerId: params.workerId,
+        scopes: params.scopes,
+        ttlHours: params.ttlHours,
+        issuedBy: params.issuedBy,
+      }),
+    });
+    clearTimeout(timer);
+
+    const payload = (await response.json().catch(() => ({}))) as Partial<ServerSignResponse>;
+    if (!response.ok || !payload.ok || !payload.token || !payload.tokenHash) {
+      throw new Error(payload.message || `Server rejected magic link token signing (HTTP ${response.status}).`);
+    }
+
+    return payload as ServerSignResponse;
+  } catch (err: any) {
+    clearTimeout(timer);
+    if (err?.name === 'AbortError') {
+      throw new Error('Timed out while requesting a signed magic link from the server. Please retry.');
+    }
+    throw err;
+  }
+};
+
+/**
+ * Verifies a magic link token's HS256 cryptographic signature on the server.
+ * Prevents forged or tampered client tokens from being accepted.
+ */
+const verifyTokenSignatureOnServer = async (rawToken: string): Promise<ServerVerifyOutcome> => {
+  if (!isDeviceOnline()) {
+    return { status: 'UNREACHABLE' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SERVER_API_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(`${getMagicLinkApiBaseUrl()}/api/magic-links/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      cache: 'no-store',
+      signal: controller.signal,
+      body: JSON.stringify({ token: rawToken }),
+    });
+    clearTimeout(timer);
+
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { status: 'UNREACHABLE' };
+    }
+
+    const payload = (await response.json().catch(() => ({}))) as Record<string, any>;
+    if (response.status === 401 || response.status === 400 || payload.validSignature === false) {
+      return {
+        status: 'INVALID',
+        tokenHash: typeof payload.tokenHash === 'string' ? payload.tokenHash : undefined,
+        errorCode: typeof payload.errorCode === 'string' ? payload.errorCode : 'INVALID_SIGNATURE',
+        message:
+          typeof payload.message === 'string'
+            ? payload.message
+            : 'Invalid or forged magic link token.',
+      };
+    }
+
+    if (response.ok && payload.validSignature === true) {
+      return {
+        status: 'VALID',
+        tokenHash: typeof payload.tokenHash === 'string' ? payload.tokenHash : undefined,
+        isExpired: Boolean(payload.isExpired),
+        expiresAt: typeof payload.expiresAt === 'string' ? payload.expiresAt : undefined,
+        claims: payload.claims,
+      };
+    }
+
+    return { status: 'UNREACHABLE' };
+  } catch {
+    clearTimeout(timer);
+    return { status: 'UNREACHABLE' };
+  }
+};
+
+const getVerifiedPortalCacheInternal = (tokenHash: string): CachedWorkerPortalSnapshot | null => {
+  if (!tokenHash || typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(`${VERIFIED_PORTAL_CACHE_PREFIX}${tokenHash}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedWorkerPortalSnapshot;
+    if (!parsed || parsed.tokenHash !== tokenHash || !Array.isArray(parsed.allowedScopes)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
+const saveVerifiedPortalCacheInternal = (
+  tokenHash: string,
+  snapshot: CachedWorkerPortalSnapshot
+): void => {
+  if (!tokenHash || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(
+      `${VERIFIED_PORTAL_CACHE_PREFIX}${tokenHash}`,
+      JSON.stringify({
+        ...snapshot,
+        tokenHash,
+        cachedAt: snapshot.cachedAt || new Date().toISOString(),
+      })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+};
+
+const clearVerifiedPortalCacheInternal = (tokenHash: string): void => {
+  if (!tokenHash || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(`${VERIFIED_PORTAL_CACHE_PREFIX}${tokenHash}`);
+  } catch {
+    // Ignore storage errors
+  }
+};
 
 const isDeviceOnline = (): boolean => {
   if (typeof navigator === 'undefined') return true;
@@ -540,7 +785,7 @@ const sanitizeAccessLog = (entries?: DeviceAccessEntry[]): DeviceAccessEntry[] =
 
 /**
  * Serializes a WorkerAccessToken for Firestore persistence at magicLinks/{tokenHash}.
- * Security: The raw bearer token (wft_...) is NEVER persisted to Firestore; only its SHA-256 tokenHash is stored.
+ * Security: The raw signed JWT bearer token is NEVER persisted to Firestore; only its SHA-256 tokenHash is stored.
  */
 const toFirestoreMagicLinkDoc = (
   record: Partial<Omit<WorkerAccessToken, 'scope'>> & {
@@ -552,6 +797,13 @@ const toFirestoreMagicLinkDoc = (
 ): FirestoreMagicLinkDocument => {
   const nowIso = new Date().toISOString();
   const normalizedScopes = normalizeMagicLinkScopes(record.scopes, record.scope);
+  const accessCount =
+    typeof record.accessCount === 'number' && Number.isFinite(record.accessCount) && record.accessCount >= 0
+      ? record.accessCount
+      : Array.isArray(record.accessLog)
+      ? record.accessLog.length
+      : 0;
+  const lastAccessedAt = record.lastAccessedAt || record.lastUsedAt;
   return {
     tokenHash: record.tokenHash,
     ...(record.id ? { id: record.id } : {}),
@@ -569,11 +821,13 @@ const toFirestoreMagicLinkDoc = (
     ttlHours: typeof record.ttlHours === 'number' ? record.ttlHours : 72,
     ...(record.targetMonth ? { targetMonth: record.targetMonth } : {}),
     ...(record.shiftId ? { shiftId: record.shiftId } : {}),
-    revoked: Boolean(record.revoked),
+    revoked: Boolean(record.revoked || record.revokedAt),
     ...(record.revokedAt ? { revokedAt: record.revokedAt } : {}),
     ...(record.revokedBy ? { revokedBy: record.revokedBy } : {}),
     ...(record.revocationReason ? { revocationReason: record.revocationReason } : {}),
-    ...(record.lastUsedAt ? { lastUsedAt: record.lastUsedAt } : {}),
+    ...(lastAccessedAt ? { lastUsedAt: lastAccessedAt, lastAccessedAt } : {}),
+    accessCount,
+    ...(record.tokenAlgorithm ? { tokenAlgorithm: record.tokenAlgorithm } : {}),
     accessLog: sanitizeAccessLog(record.accessLog),
     flaggedMultiDevice: Boolean(record.flaggedMultiDevice),
     ...(record.flaggedReason ? { flaggedReason: record.flaggedReason } : {}),
@@ -644,18 +898,27 @@ const upsertStoredToken = (record: WorkerAccessToken): WorkerAccessToken => {
   if (idx !== -1) {
     const existing = tokens[idx];
     const preservedRawToken =
-      record.token && record.token.startsWith('wft_')
+      isRawBearerToken(record.token)
         ? record.token
-        : existing.token && existing.token.startsWith('wft_')
+        : isRawBearerToken(existing.token)
         ? existing.token
         : record.token || existing.token || record.tokenHash;
+    const mergedAccessCount = Math.max(
+      typeof existing.accessCount === 'number' ? existing.accessCount : 0,
+      typeof record.accessCount === 'number' ? record.accessCount : 0
+    );
+    const mergedLastAccessedAt =
+      record.lastAccessedAt || record.lastUsedAt || existing.lastAccessedAt || existing.lastUsedAt;
     const merged: WorkerAccessToken = {
       ...existing,
       ...record,
       scopes: normalizedScopes,
       scope: normalizedScopes[0],
       token: preservedRawToken,
-      revoked: Boolean(existing.revoked || record.revoked),
+      revoked: Boolean(existing.revoked || record.revoked || existing.revokedAt || record.revokedAt),
+      lastUsedAt: mergedLastAccessedAt,
+      lastAccessedAt: mergedLastAccessedAt,
+      accessCount: mergedAccessCount,
       accessLog: sanitizeAccessLog([...(existing.accessLog || []), ...(record.accessLog || [])]),
     };
     tokens[idx] = merged;
@@ -666,6 +929,8 @@ const upsertStoredToken = (record: WorkerAccessToken): WorkerAccessToken => {
     ...record,
     scopes: normalizedScopes,
     scope: normalizedScopes[0],
+    lastAccessedAt: record.lastAccessedAt || record.lastUsedAt,
+    accessCount: typeof record.accessCount === 'number' ? record.accessCount : 0,
   };
   const updatedList = [normalizedRecord, ...tokens];
   saveStoredTokens(updatedList);
@@ -680,15 +945,21 @@ const fromFirestoreMagicLinkDoc = (
   const tokenHash = typeof data.tokenHash === 'string' && data.tokenHash ? data.tokenHash : docId;
   const localMatch = getStoredTokens().find((t) => t.tokenHash === tokenHash);
   const resolvedToken =
-    rawToken && rawToken.startsWith('wft_')
-      ? rawToken
-      : localMatch?.token && localMatch.token.startsWith('wft_')
-      ? localMatch.token
+    isRawBearerToken(rawToken)
+      ? rawToken!
+      : isRawBearerToken(localMatch?.token)
+      ? localMatch!.token
       : tokenHash;
 
   // Authoritative scopes straight from Firestore (preserves explicit `[]`)
   const scopes = normalizeMagicLinkScopes(data.scopes, data.scope);
   sessionScopeCache.set(tokenHash, scopes);
+  const sanitizedLog = sanitizeAccessLog(data.accessLog);
+  const lastAccessedAt = data.lastAccessedAt || data.lastUsedAt;
+  const accessCount =
+    typeof data.accessCount === 'number' && Number.isFinite(data.accessCount)
+      ? data.accessCount
+      : sanitizedLog.length;
 
   return {
     id: data.id || localMatch?.id || `token-${tokenHash.slice(0, 12)}`,
@@ -708,12 +979,15 @@ const fromFirestoreMagicLinkDoc = (
     ttlHours: typeof data.ttlHours === 'number' ? data.ttlHours : 72,
     targetMonth: data.targetMonth,
     shiftId: data.shiftId,
-    accessLog: sanitizeAccessLog(data.accessLog),
-    revoked: Boolean(data.revoked),
+    accessLog: sanitizedLog,
+    revoked: Boolean(data.revoked || data.revokedAt),
     revokedAt: data.revokedAt,
     revokedBy: data.revokedBy,
     revocationReason: data.revocationReason,
-    lastUsedAt: data.lastUsedAt,
+    lastUsedAt: lastAccessedAt,
+    lastAccessedAt,
+    accessCount,
+    tokenAlgorithm: data.tokenAlgorithm === 'HS256' ? 'HS256' : localMatch?.tokenAlgorithm,
     flaggedMultiDevice: Boolean(data.flaggedMultiDevice),
     flaggedReason: data.flaggedReason,
     deliveryStatus: data.deliveryStatus || 'PENDING',
@@ -727,7 +1001,7 @@ const fromFirestoreMagicLinkDoc = (
 /**
  * Idempotently persists a magic link token document to Firestore at magicLinks/{tokenHash}.
  * Using tokenHash as the document ID guarantees no duplicate records can be created,
- * and merging preserves monotonic revocation & combined access logs on replay.
+ * and merging preserves monotonic revocation, accessCount & combined access logs on replay.
  */
 const persistTokenDocumentToFirestore = async (
   input: WorkerAccessToken | FirestoreMagicLinkDocument
@@ -747,11 +1021,20 @@ const persistTokenDocumentToFirestore = async (
       // Proceed with idempotent merge write if pre-read fails transiently
     }
 
+    const mergedAccessCount = existingData
+      ? Math.max(
+          typeof existingData.accessCount === 'number' ? existingData.accessCount : 0,
+          docPayload.accessCount
+        )
+      : docPayload.accessCount;
+    const mergedLastAccessedAt =
+      docPayload.lastAccessedAt || existingData?.lastAccessedAt || existingData?.lastUsedAt;
+
     const mergedDoc: FirestoreMagicLinkDocument = existingData
       ? {
           ...docPayload,
           issuedAt: existingData.issuedAt || docPayload.issuedAt,
-          revoked: Boolean(existingData.revoked || docPayload.revoked),
+          revoked: Boolean(existingData.revoked || docPayload.revoked || existingData.revokedAt || docPayload.revokedAt),
           ...(existingData.revokedAt || docPayload.revokedAt
             ? { revokedAt: existingData.revokedAt || docPayload.revokedAt }
             : {}),
@@ -761,6 +1044,10 @@ const persistTokenDocumentToFirestore = async (
           ...(existingData.revocationReason || docPayload.revocationReason
             ? { revocationReason: existingData.revocationReason || docPayload.revocationReason }
             : {}),
+          ...(mergedLastAccessedAt
+            ? { lastUsedAt: mergedLastAccessedAt, lastAccessedAt: mergedLastAccessedAt }
+            : {}),
+          accessCount: mergedAccessCount,
           accessLog: sanitizeAccessLog([
             ...(Array.isArray(existingData.accessLog) ? existingData.accessLog : []),
             ...docPayload.accessLog,
@@ -817,13 +1104,14 @@ const queueMagicLinkForOfflineSync = async (record: WorkerAccessToken): Promise<
 };
 
 /**
- * Resolves a token string (either raw bearer `wft_...` or SHA-256 `tokenHash`) into its canonical `tokenHash`.
+ * Resolves a token string (signed JWT bearer token, legacy `wft_...`, or SHA-256 `tokenHash`) into its canonical `tokenHash`.
+ * Checks localStorage first for performance before falling back to Web Crypto SHA-256.
  */
 const resolveTokenHash = async (tokenOrHash: string): Promise<{ tokenHash: string; rawToken?: string }> => {
   const trimmed = (tokenOrHash || '').trim();
   if (!trimmed) return { tokenHash: '' };
 
-  if (trimmed.startsWith('wft_')) {
+  if (isRawBearerToken(trimmed)) {
     const localMatch = getStoredTokens().find((t) => t.token === trimmed);
     const tokenHash = localMatch?.tokenHash || (await computeSha256(trimmed));
     return { tokenHash, rawToken: trimmed };
@@ -834,6 +1122,7 @@ const resolveTokenHash = async (tokenOrHash: string): Promise<{ tokenHash: strin
 
 export type MagicLinkVerificationErrorCode =
   | 'MISSING_TOKEN'
+  | 'INVALID_SIGNATURE'
   | 'NOT_FOUND'
   | 'REVOKED'
   | 'EXPIRED'
@@ -844,27 +1133,27 @@ export type MagicLinkVerificationErrorCode =
   | 'FIRESTORE_READ_ERROR';
 
 type FirestoreLookupResult =
-  | { status: 'FOUND'; record: WorkerAccessToken }
+  | { status: 'FOUND'; record: WorkerAccessToken; docId: string; fromOfflineCache?: boolean }
   | { status: 'NOT_FOUND' }
   | { status: 'TIMEOUT'; errorMessage: string }
   | { status: 'ERROR'; errorMessage: string };
 
-const formatExactExpiryDate = (expiresAtIso: string): string => {
+/**
+ * Formats an ISO date strictly as "20 Nov 2026" for exact user-facing expiry messages.
+ */
+export const formatExactExpiryDate = (expiresAtIso: string): string => {
   const expiry = new Date(expiresAtIso);
   if (Number.isNaN(expiry.getTime())) return expiresAtIso;
-  return expiry.toLocaleString('en-IN', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  });
+  const day = expiry.getDate();
+  const month = expiry.toLocaleString('en-GB', { month: 'short' });
+  const year = expiry.getFullYear();
+  return `${day} ${month} ${year}`;
 };
 
 /**
- * Queries Firestore `magicLinks/{tokenHash}` directly with a bounded timeout so verification
- * never hangs. Distinguishes FOUND, NOT_FOUND, TIMEOUT (network/offline), and READ ERROR cleanly.
+ * Queries Firestore `magicLinks` by `tokenHash` (direct doc ID lookup + fallback field query `where('tokenHash', '==', tokenHash)`)
+ * with a bounded timeout so verification never hangs.
+ * Distinguishes FOUND (live server or SDK offline cache), NOT_FOUND, TIMEOUT (offline), and READ ERROR cleanly.
  */
 const fetchTokenFromFirestoreByHash = async (
   tokenHash: string,
@@ -876,19 +1165,24 @@ const fetchTokenFromFirestoreByHash = async (
   const docRef = doc(db, MAGIC_LINKS_COLLECTION, tokenHash);
 
   if (!isDeviceOnline()) {
-    // When offline, check Firestore's local SDK cache before returning a network error
+    // When offline, check Firestore's local SDK cache before returning an offline error
     try {
       const cachedSnap = await withFirestoreTimeout(getDoc(docRef), 2000);
       if (cachedSnap.exists()) {
         const hydrated = fromFirestoreMagicLinkDoc(cachedSnap.id, cachedSnap.data(), rawToken);
-        return { status: 'FOUND', record: upsertStoredToken(hydrated) };
+        return {
+          status: 'FOUND',
+          record: upsertStoredToken(hydrated),
+          docId: cachedSnap.id,
+          fromOfflineCache: true,
+        };
       }
     } catch {
       // Ignore cache miss while offline
     }
     return {
       status: 'TIMEOUT',
-      errorMessage: 'Network error. Please check your connection.',
+      errorMessage: 'Unable to verify link. Please check your connection.',
     };
   }
 
@@ -896,16 +1190,35 @@ const fetchTokenFromFirestoreByHash = async (
     const snap = await withFirestoreTimeout(getDocFromServer(docRef), FIRESTORE_OP_TIMEOUT_MS);
     if (snap.exists()) {
       const hydrated = fromFirestoreMagicLinkDoc(snap.id, snap.data(), rawToken);
-      return { status: 'FOUND', record: upsertStoredToken(hydrated) };
+      return { status: 'FOUND', record: upsertStoredToken(hydrated), docId: snap.id };
     }
+
+    // Secondary lookup by tokenHash field in case document ID differs from tokenHash
+    const hashQuery = query(
+      collection(db, MAGIC_LINKS_COLLECTION),
+      where('tokenHash', '==', tokenHash),
+      limit(1)
+    );
+    const querySnap = await withFirestoreTimeout(getDocs(hashQuery), FIRESTORE_OP_TIMEOUT_MS);
+    if (!querySnap.empty) {
+      const matchedDoc = querySnap.docs[0];
+      const hydrated = fromFirestoreMagicLinkDoc(matchedDoc.id, matchedDoc.data(), rawToken);
+      return { status: 'FOUND', record: upsertStoredToken(hydrated), docId: matchedDoc.id };
+    }
+
     return { status: 'NOT_FOUND' };
   } catch (error) {
-    // If server read failed/timed out, check Firestore's own local cache for a positive hit only
+    // If server read failed/timed out, check Firestore's own local cache for an offline fallback hit
     try {
       const cachedSnap = await withFirestoreTimeout(getDoc(docRef), 2000);
       if (cachedSnap.exists()) {
         const hydrated = fromFirestoreMagicLinkDoc(cachedSnap.id, cachedSnap.data(), rawToken);
-        return { status: 'FOUND', record: upsertStoredToken(hydrated) };
+        return {
+          status: 'FOUND',
+          record: upsertStoredToken(hydrated),
+          docId: cachedSnap.id,
+          fromOfflineCache: true,
+        };
       }
     } catch {
       // Fall through to structured error reporting
@@ -915,12 +1228,12 @@ const fetchTokenFromFirestoreByHash = async (
     if (isNetworkOrTimeoutError(error)) {
       return {
         status: 'TIMEOUT',
-        errorMessage: 'Network error. Please check your connection.',
+        errorMessage: 'Unable to verify link. Please check your connection.',
       };
     }
     return {
       status: 'ERROR',
-      errorMessage: 'Unable to verify link. Please try again.',
+      errorMessage: 'Unable to verify link. Please check your connection.',
     };
   }
 };
@@ -1228,14 +1541,20 @@ export const magicLinkService = {
 
     const ttlHours = params.ttlHours || 72;
     const now = Date.now();
-    const nowIso = new Date(now).toISOString();
-    const expiresAt = new Date(now + ttlHours * 3600 * 1000).toISOString();
 
-    const randomHex = Array.from(crypto.getRandomValues(new Uint8Array(16)))
-      .map(b => b.toString(16).padStart(2, '0'))
-      .join('');
-    const token = `wft_${randomHex}`;
-    const tokenHash = await computeSha256(token);
+    // Server-side HS256 JWT token signing: client NEVER generates or signs tokens locally
+    const signed = await requestServerSignedMagicLinkToken({
+      tenantId: params.tenantId,
+      workerId: params.worker.id,
+      scopes: resolvedScopes,
+      ttlHours,
+      issuedBy: params.issuedBy,
+    });
+
+    const token = signed.token;
+    const tokenHash = signed.tokenHash;
+    const nowIso = signed.issuedAt || new Date(now).toISOString();
+    const expiresAt = signed.expiresAt || new Date(now + ttlHours * 3600 * 1000).toISOString();
 
     const tokenRecord: WorkerAccessToken = {
       id: `token-${now}-${Math.random().toString(36).substring(2, 7)}`,
@@ -1251,10 +1570,12 @@ export const magicLinkService = {
       issuedBy: params.issuedBy,
       issuedAt: nowIso,
       expiresAt,
-      ttlHours,
+      ttlHours: signed.ttlHours || ttlHours,
       targetMonth: params.targetMonth || new Date().toISOString().slice(0, 7),
       shiftId: params.shiftId || params.worker.shiftId || 'default',
       accessLog: [],
+      accessCount: 0,
+      tokenAlgorithm: 'HS256',
       revoked: false,
       flaggedMultiDevice: false,
       deliveryStatus: 'PENDING',
@@ -1268,6 +1589,7 @@ export const magicLinkService = {
     upsertStoredToken(tokenRecord);
 
     // Persist to central Firestore collection `magicLinks` using `tokenHash` as document ID
+    // Firestore is the single source of truth so the link remains valid even after manager closes browser or logs out.
     let persistedToFirestore = false;
     let queuedOffline = false;
 
@@ -1472,6 +1794,23 @@ export const magicLinkService = {
   },
 
   /**
+   * Verified Offline Portal Cache helpers:
+   * Persists real Firestore-loaded portal data per tokenHash so workers can view
+   * a cached version if Firestore goes offline (never fabricates dummy data).
+   */
+  saveVerifiedPortalCache: (tokenHash: string, snapshot: CachedWorkerPortalSnapshot): void => {
+    saveVerifiedPortalCacheInternal(tokenHash, snapshot);
+  },
+
+  getVerifiedPortalCache: (tokenHash: string): CachedWorkerPortalSnapshot | null => {
+    return getVerifiedPortalCacheInternal(tokenHash);
+  },
+
+  clearVerifiedPortalCache: (tokenHash: string): void => {
+    clearVerifiedPortalCacheInternal(tokenHash);
+  },
+
+  /**
    * Real-time check to verify if a token is still active (used for 10s lifecycle polling).
    * Queries Firestore (magicLinks/{tokenHash}) as the source of truth so revocations
    * and scope edits performed on any manager device take effect across all worker devices.
@@ -1495,25 +1834,26 @@ export const magicLinkService = {
         return {
           active: false,
           errorCode: 'NETWORK_TIMEOUT',
-          error: 'Network error. Please check your connection.',
+          error: 'Unable to verify link. Please check your connection.',
         };
       }
       if (firestoreReadFailed) {
         return {
           active: false,
           errorCode: 'FIRESTORE_READ_ERROR',
-          error: 'Unable to verify link. Please try again.',
+          error: 'Unable to verify link. Please check your connection.',
         };
       }
       return { active: false, errorCode: 'NOT_FOUND', error: 'Link not found' };
     }
-    if (record.revoked) {
-      const reason = record.revocationReason || 'access revoked by manager';
+    if (record.revoked || Boolean(record.revokedAt)) {
+      clearVerifiedPortalCacheInternal(record.tokenHash);
+      const reason = record.revocationReason || 'disabled by manager';
       return {
         active: false,
         errorCode: 'REVOKED',
         revocationReason: reason,
-        error: `This link has been revoked (Reason: ${reason}). Contact your manager.`,
+        error: 'This link has been disabled.',
         tokenRecord: record,
       };
     }
@@ -1523,7 +1863,7 @@ export const magicLinkService = {
         active: false,
         errorCode: 'EXPIRED',
         expiresAt: record.expiresAt,
-        error: `This link expired on ${formattedExpiry}. Contact your manager.`,
+        error: `This link expired on ${formattedExpiry}. Ask your manager for a new one.`,
         tokenRecord: record,
       };
     }
@@ -1546,15 +1886,17 @@ export const magicLinkService = {
   },
 
   /**
-   * Verifies a magic link token directly against Firestore `magicLinks/{tokenHash}` (source of truth):
-   * 1. Always fetches fresh permissions from Firestore (NEVER caches scopes in localStorage) so
-   *    manager edits to link scopes take effect immediately on the worker's next page refresh.
-   * 2. Validates `revoked`, tenant suspension, and `expiresAt`.
-   * 3. Enforces dynamic scopes:
-   *    - Empty `scopes` array -> returns HTTP 403 `EMPTY_SCOPE` with exact required message.
-   *    - Requested restricted route (e.g. `/w/:token/payslip`) not in `scopes` -> returns HTTP 403 `FORBIDDEN_SCOPE`
-   *      and records a DENIED security audit log entry.
-   * 4. Tracks multi-device access and persists `accessLog`.
+   * Session-Independent Token Verification against Firestore `magicLinks` (single source of truth):
+   * 1. Verifies the HS256 JWT cryptographic signature on the server (rejects forged/tampered tokens).
+   * 2. Checks localStorage first (for performance / fast hash resolution & offline fallback).
+   * 3. Queries Firestore by `tokenHash` as the single source of truth so links remain valid even if
+   *    the manager closed their browser or logged out — and revocations take effect immediately.
+   * 4. Validates `revoked`/`revokedAt` ("This link has been disabled.") and `expiresAt`
+   *    ("This link expired on DD Mon YYYY. Ask your manager for a new one.") from Firestore.
+   * 5. Offline edge case: if Firestore is unreachable, serves a previously verified cached version
+   *    (if available and still valid) or returns "Unable to verify link. Please check your connection."
+   *    without ever showing dummy data.
+   * 6. On successful verification, updates `lastAccessedAt` and atomically increments `accessCount` in Firestore.
    */
   verifyAndTrackAccess: async (
     token: string,
@@ -1571,6 +1913,9 @@ export const magicLinkService = {
     expiresAt?: string;
     canRetry?: boolean;
     verificationSource?: 'local_cache' | 'firestore' | 'offline_queue';
+    isCachedOffline?: boolean;
+    cachedAt?: string;
+    cachedPortalSnapshot?: CachedWorkerPortalSnapshot;
     tokenRecord?: WorkerAccessToken;
     isFlagged?: boolean;
     isProvisional?: boolean;
@@ -1588,52 +1933,138 @@ export const magicLinkService = {
 
     const trimmedToken = token.trim();
     const now = new Date();
-    const { tokenHash, rawToken } = await resolveTokenHash(trimmedToken);
 
+    // Step 1: Check localStorage first (for performance: fast tokenHash lookup & local cache hit)
+    const localTokens = getStoredTokens();
+    const localMatch =
+      localTokens.find((t) => t.token === trimmedToken || t.tokenHash === trimmedToken) || null;
+    const resolved = await resolveTokenHash(trimmedToken);
+    const tokenHash = localMatch?.tokenHash || resolved.tokenHash;
+    const rawToken = resolved.rawToken || (isRawBearerToken(trimmedToken) ? trimmedToken : undefined);
+
+    if (!tokenHash) {
+      return {
+        isValid: false,
+        httpStatus: 400,
+        errorCode: 'MISSING_TOKEN',
+        error: 'Invalid or missing magic link token.',
+      };
+    }
+
+    // Step 2: Server-side cryptographic JWT signature verification (prevents forged tokens)
+    const signatureCheck = await verifyTokenSignatureOnServer(trimmedToken);
+    if (signatureCheck.status === 'INVALID') {
+      clearVerifiedPortalCacheInternal(tokenHash);
+      return {
+        isValid: false,
+        httpStatus: 401,
+        errorCode: 'INVALID_SIGNATURE',
+        error: signatureCheck.message || 'Invalid or forged magic link token. Ask your manager for a new one.',
+      };
+    }
+
+    const effectiveTokenHash = signatureCheck.tokenHash || tokenHash;
+
+    // Step 3: Query Firestore by tokenHash as the single source of truth for expiresAt, revokedAt & scopes
     let record: WorkerAccessToken | null = null;
+    let firestoreDocId = effectiveTokenHash;
     let verificationSource: 'local_cache' | 'firestore' | 'offline_queue' = 'firestore';
+    let isCachedOffline = false;
+    const cachedPortalSnapshot = getVerifiedPortalCacheInternal(effectiveTokenHash);
 
-    // Step 1: Always fetch fresh from Firestore server first (NO localStorage scope caching)
-    const firestoreResult = await fetchTokenFromFirestoreByHash(tokenHash, rawToken);
+    const firestoreResult = await fetchTokenFromFirestoreByHash(effectiveTokenHash, rawToken);
 
     if (firestoreResult.status === 'FOUND') {
       record = { ...firestoreResult.record };
-      verificationSource = 'firestore';
-    } else {
+      firestoreDocId = firestoreResult.docId || effectiveTokenHash;
+      if (firestoreResult.fromOfflineCache) {
+        isCachedOffline = true;
+        verificationSource = 'local_cache';
+      } else {
+        verificationSource = 'firestore';
+      }
+    } else if (firestoreResult.status === 'NOT_FOUND') {
       // Check E2 IndexedDB offline queue only for links created offline and awaiting first Firestore sync
       const queuedItem = syncService
         .getCachedQueue()
-        .find((q) => q.entityType === 'MAGIC_LINK' && q.recordId === tokenHash);
+        .find((q) => q.entityType === 'MAGIC_LINK' && q.recordId === effectiveTokenHash);
 
       if (queuedItem?.payload) {
         record = {
-          ...fromFirestoreMagicLinkDoc(tokenHash, queuedItem.payload, rawToken),
+          ...fromFirestoreMagicLinkDoc(effectiveTokenHash, queuedItem.payload, rawToken),
           syncStatus: 'PENDING_LOCAL',
           persistedToFirestore: false,
         };
         verificationSource = 'offline_queue';
-      } else if (firestoreResult.status === 'TIMEOUT') {
-        return {
-          isValid: false,
-          httpStatus: 503,
-          errorCode: 'NETWORK_TIMEOUT',
-          error: 'Network error. Please check your connection.',
-          canRetry: true,
-        };
-      } else if (firestoreResult.status === 'ERROR') {
-        return {
-          isValid: false,
-          httpStatus: 503,
-          errorCode: 'FIRESTORE_READ_ERROR',
-          error: 'Unable to verify link. Please try again.',
-          canRetry: true,
-        };
       } else {
+        clearVerifiedPortalCacheInternal(effectiveTokenHash);
         return {
           isValid: false,
           httpStatus: 404,
           errorCode: 'NOT_FOUND',
-          error: 'Magic link not found or invalid. Please request a new link from your supervisor.',
+          error: 'Magic link not found or invalid. Please ask your manager for a new one.',
+        };
+      }
+    } else {
+      // Firestore offline / unreachable (TIMEOUT | ERROR):
+      // Show previously verified cached version (if available and still valid) — NEVER show dummy data.
+      const offlineRecord = localMatch
+        ? {
+            ...localMatch,
+            scopes:
+              cachedPortalSnapshot?.allowedScopes && cachedPortalSnapshot.allowedScopes.length > 0
+                ? cachedPortalSnapshot.allowedScopes
+                : localMatch.scopes,
+          }
+        : null;
+
+      if (offlineRecord && (offlineRecord.revoked || Boolean(offlineRecord.revokedAt))) {
+        clearVerifiedPortalCacheInternal(effectiveTokenHash);
+        return {
+          isValid: false,
+          httpStatus: 403,
+          errorCode: 'REVOKED',
+          revocationReason: offlineRecord.revocationReason || 'disabled by manager',
+          verificationSource: 'local_cache',
+          tokenRecord: offlineRecord,
+          error: 'This link has been disabled.',
+        };
+      }
+
+      if (offlineRecord && offlineRecord.expiresAt) {
+        const cachedExpiry = new Date(offlineRecord.expiresAt);
+        if (!Number.isNaN(cachedExpiry.getTime()) && now > cachedExpiry) {
+          return {
+            isValid: false,
+            httpStatus: 403,
+            errorCode: 'EXPIRED',
+            expiresAt: offlineRecord.expiresAt,
+            verificationSource: 'local_cache',
+            tokenRecord: offlineRecord,
+            error: `This link expired on ${formatExactExpiryDate(offlineRecord.expiresAt)}. Ask your manager for a new one.`,
+          };
+        }
+      }
+
+      if (
+        offlineRecord &&
+        cachedPortalSnapshot &&
+        cachedPortalSnapshot.allowedScopes.length > 0
+      ) {
+        record = {
+          ...offlineRecord,
+          scopes: cachedPortalSnapshot.allowedScopes,
+          scope: cachedPortalSnapshot.allowedScopes[0],
+        };
+        isCachedOffline = true;
+        verificationSource = 'local_cache';
+      } else {
+        return {
+          isValid: false,
+          httpStatus: 503,
+          errorCode: 'NETWORK_TIMEOUT',
+          error: 'Unable to verify link. Please check your connection.',
+          canRetry: true,
         };
       }
     }
@@ -1643,13 +2074,15 @@ export const magicLinkService = {
         isValid: false,
         httpStatus: 404,
         errorCode: 'NOT_FOUND',
-        error: 'Magic link not found or invalid. Please request a new link from your supervisor.',
+        error: 'Magic link not found or invalid. Please ask your manager for a new one.',
       };
     }
 
-    // Step 2a: Validate revoked status (show exact revocation reason)
-    if (record.revoked) {
-      const reason = record.revocationReason || 'access revoked by manager';
+    // Step 4a: Validate revoked / revokedAt from Firestore (immediate enforcement on next page load)
+    if (record.revoked || Boolean(record.revokedAt)) {
+      clearVerifiedPortalCacheInternal(effectiveTokenHash);
+      upsertStoredToken({ ...record, revoked: true });
+      const reason = record.revocationReason || 'disabled by manager';
       return {
         isValid: false,
         httpStatus: 403,
@@ -1657,29 +2090,31 @@ export const magicLinkService = {
         revocationReason: reason,
         verificationSource,
         tokenRecord: record,
-        error: `This link has been revoked (Reason: ${reason}). Please ask your factory manager for an updated link.`,
+        error: 'This link has been disabled.',
       };
     }
 
-    // Step 2b: Tenant suspended for non-payment (E17-S4)
-    try {
-      const entitlements = await entitlementService.getTenantEntitlements(record.tenantId);
-      if (entitlements && (entitlements as any).isSuspended) {
-        const inDunningWindow = entitlements.isInGracePeriod || false;
-        if (!inDunningWindow) {
-          return {
-            isValid: false,
-            httpStatus: 403,
-            errorCode: 'TENANT_SUSPENDED',
-            verificationSource,
-            tokenRecord: record,
-            error: 'Organization access suspended. Please contact your company management.',
-          };
+    // Step 4b: Tenant suspended for non-payment (E17-S4)
+    if (!isCachedOffline) {
+      try {
+        const entitlements = await entitlementService.getTenantEntitlements(record.tenantId);
+        if (entitlements && (entitlements as any).isSuspended) {
+          const inDunningWindow = entitlements.isInGracePeriod || false;
+          if (!inDunningWindow) {
+            return {
+              isValid: false,
+              httpStatus: 403,
+              errorCode: 'TENANT_SUSPENDED',
+              verificationSource,
+              tokenRecord: record,
+              error: 'Organization access suspended. Please contact your company management.',
+            };
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
-    // Step 2c: Validate expiresAt (show exact expiry date from Firestore)
+    // Step 4c: Validate expiresAt from Firestore (exact formatted expiry date)
     const expiry = new Date(record.expiresAt);
     if (!Number.isNaN(expiry.getTime()) && now > expiry) {
       const formattedExpiry = formatExactExpiryDate(record.expiresAt);
@@ -1690,11 +2125,11 @@ export const magicLinkService = {
         expiresAt: record.expiresAt,
         verificationSource,
         tokenRecord: record,
-        error: `This link expired on ${formattedExpiry}. Magic links remain active for ${record.ttlHours} hours for security. Ask your manager for a new link.`,
+        error: `This link expired on ${formattedExpiry}. Ask your manager for a new one.`,
       };
     }
 
-    // Step 3: Scope Enforcement (Story E451-S1)
+    // Step 5: Scope Enforcement (Story E451-S1)
     const allowedScopes = normalizeMagicLinkScopes(record.scopes, record.scope);
     record.scopes = allowedScopes;
     record.scope = allowedScopes[0];
@@ -1788,8 +2223,15 @@ export const magicLinkService = {
       timestamp: nowIso
     };
 
+    const previousCount =
+      typeof record.accessCount === 'number' && Number.isFinite(record.accessCount)
+        ? record.accessCount
+        : record.accessLog?.length || 0;
+
     record.accessLog = sanitizeAccessLog([...(record.accessLog || []), accessEntry]);
+    record.lastAccessedAt = nowIso;
     record.lastUsedAt = nowIso;
+    record.accessCount = previousCount + 1;
     record.updatedAt = nowIso;
 
     // Calculate distinct devices accessed in the past 1 hour (3600000 ms)
@@ -1803,7 +2245,7 @@ export const magicLinkService = {
 
     // Multi-device sharing risk threshold: >2 distinct devices within 1 hour
     let isFlagged = record.flaggedMultiDevice || false;
-    if (distinctDevices.size > 2 && !record.flaggedMultiDevice) {
+    if (!isCachedOffline && distinctDevices.size > 2 && !record.flaggedMultiDevice) {
       record.flaggedMultiDevice = true;
       record.flaggedReason = `Shared link anomaly: Accessed from ${distinctDevices.size} distinct devices within 1 hour`;
       isFlagged = true;
@@ -1852,13 +2294,27 @@ export const magicLinkService = {
       (allowedScopes.includes('PAYSLIP') || allowedScopes.includes('SCHEDULE')) &&
       deviceAttestationService.isOutageSimulated();
 
-    // Update non-permission metadata cache & persist updated accessLog to Firestore (never caches scopes in localStorage)
+    // Step 6: Update local metadata cache & atomically update lastAccessedAt + increment accessCount in Firestore
     upsertStoredToken(record);
-    if (isDeviceOnline()) {
-      persistTokenDocumentToFirestore(record).catch(() => {
-        void queueMagicLinkForOfflineSync(record!);
-      });
-    } else {
+    if (isDeviceOnline() && !isCachedOffline) {
+      const targetDocRef = doc(db, MAGIC_LINKS_COLLECTION, firestoreDocId);
+      const trackingPayload: Record<string, any> = {
+        lastAccessedAt: nowIso,
+        lastUsedAt: nowIso,
+        accessCount: increment(1),
+        accessLog: record.accessLog,
+        flaggedMultiDevice: Boolean(record.flaggedMultiDevice),
+        updatedAt: nowIso,
+        ...(record.flaggedReason ? { flaggedReason: record.flaggedReason } : {}),
+      };
+      try {
+        await withFirestoreTimeout(updateDoc(targetDocRef, trackingPayload), FIRESTORE_OP_TIMEOUT_MS);
+      } catch {
+        persistTokenDocumentToFirestore(record).catch(() => {
+          void queueMagicLinkForOfflineSync(record!);
+        });
+      }
+    } else if (!isCachedOffline) {
       void queueMagicLinkForOfflineSync(record);
     }
 
@@ -1867,6 +2323,9 @@ export const magicLinkService = {
       httpStatus: 200,
       allowedScopes,
       verificationSource,
+      isCachedOffline,
+      cachedAt: isCachedOffline ? cachedPortalSnapshot?.cachedAt : undefined,
+      cachedPortalSnapshot: isCachedOffline ? cachedPortalSnapshot || undefined : undefined,
       tokenRecord: record,
       isFlagged,
       distinctDeviceCount: distinctDevices.size,
@@ -2057,6 +2516,7 @@ export const magicLinkService = {
     };
 
     upsertStoredToken(revokedRecord);
+    clearVerifiedPortalCacheInternal(revokedRecord.tokenHash);
 
     if (isDeviceOnline()) {
       try {
@@ -2125,6 +2585,7 @@ export const magicLinkService = {
 
     // Persist every revoked token to Firestore (or queue to E2 if offline)
     for (const revokedRec of toPersist) {
+      clearVerifiedPortalCacheInternal(revokedRec.tokenHash);
       if (isDeviceOnline()) {
         try {
           await persistTokenDocumentToFirestore(revokedRec);

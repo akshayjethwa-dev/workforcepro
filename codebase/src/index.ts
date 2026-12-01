@@ -26,8 +26,13 @@ export { cashfreeWebhook } from "./cashfree";
 // Razorpay functions
 export { createRazorpayOrder, verifyRazorpayPayment } from "./razorpay";
 
-// Scope-enforced Magic Link API (403 Forbidden enforcement)
-export { magicLinkScopedApi, verifyMagicLinkScopeAccess } from "./magicLinkAccess";
+// Scope-enforced Magic Link API & Server-Signed JWT Issuance (403 Forbidden enforcement)
+export {
+  issueMagicLinkToken,
+  verifyMagicLinkToken,
+  magicLinkScopedApi,
+  verifyMagicLinkScopeAccess,
+} from "./magicLinkAccess";
 
 // For cost control, set the maximum number of containers that can be
 // running at the same time.
