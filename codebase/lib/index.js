@@ -8,7 +8,7 @@
  * See a full list of supported triggers at https://firebase.google.com/docs/functions
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.validatePayrollFinalization = exports.auditTenantSalaryStructures = exports.validateOneNumberSalary = exports.verifyRazorpayPayment = exports.createRazorpayOrder = exports.cashfreeWebhook = exports.verifyCashfreePayment = exports.createCashfreeOrder = void 0;
+exports.validatePayrollFinalization = exports.auditTenantSalaryStructures = exports.validateOneNumberSalary = exports.verifyMagicLinkScopeAccess = exports.magicLinkScopedApi = exports.verifyMagicLinkToken = exports.issueMagicLinkToken = exports.verifyRazorpayPayment = exports.createRazorpayOrder = exports.cashfreeWebhook = exports.verifyCashfreePayment = exports.createCashfreeOrder = void 0;
 const firebase_functions_1 = require("firebase-functions");
 const https_1 = require("firebase-functions/v2/https");
 const wageValidation_1 = require("./wageValidation");
@@ -23,6 +23,12 @@ Object.defineProperty(exports, "cashfreeWebhook", { enumerable: true, get: funct
 var razorpay_1 = require("./razorpay");
 Object.defineProperty(exports, "createRazorpayOrder", { enumerable: true, get: function () { return razorpay_1.createRazorpayOrder; } });
 Object.defineProperty(exports, "verifyRazorpayPayment", { enumerable: true, get: function () { return razorpay_1.verifyRazorpayPayment; } });
+// Scope-enforced Magic Link API & Server-Signed JWT Issuance (403 Forbidden enforcement)
+var magicLinkAccess_1 = require("./magicLinkAccess");
+Object.defineProperty(exports, "issueMagicLinkToken", { enumerable: true, get: function () { return magicLinkAccess_1.issueMagicLinkToken; } });
+Object.defineProperty(exports, "verifyMagicLinkToken", { enumerable: true, get: function () { return magicLinkAccess_1.verifyMagicLinkToken; } });
+Object.defineProperty(exports, "magicLinkScopedApi", { enumerable: true, get: function () { return magicLinkAccess_1.magicLinkScopedApi; } });
+Object.defineProperty(exports, "verifyMagicLinkScopeAccess", { enumerable: true, get: function () { return magicLinkAccess_1.verifyMagicLinkScopeAccess; } });
 // For cost control, set the maximum number of containers that can be
 // running at the same time.
 (0, firebase_functions_1.setGlobalOptions)({
