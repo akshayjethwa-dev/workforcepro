@@ -2008,6 +2008,8 @@ export const GratuityScreen: React.FC<Props> = ({ onNavigate }) => {
           data={fnfPayslipPreview}
           companyName={profile?.companyName || 'WorkForce Pro Factory'}
           siteAddress={orgSettings?.baseLocation?.address}
+          worker={workers.find((w) => w.id === fnfPayslipPreview.workerId) || null}
+          orgSettings={orgSettings}
           onClose={() => setFnfPayslipPreview(null)}
         />
       )}

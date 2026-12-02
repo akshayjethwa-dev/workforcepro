@@ -313,6 +313,30 @@ export interface OrgSettings {
   whatsappConfig?: WhatsAppBridgeConfig;
   deviceIntegrityConfig?: DeviceIntegrityConfig;
   expensePolicy?: ExpensePolicyConfig;
+  currencyCode?: string;
+  currencySymbol?: string;
+  currencyLocale?: string;
+  payslipConfig?: PayslipConfig;
+}
+
+export interface PayslipCustomColumn {
+  id: string;
+  label: string;
+  type: 'EARNING' | 'DEDUCTION';
+  amount: number;
+  note?: string;
+}
+
+export interface PayslipConfig {
+  currencyCode?: string;
+  currencySymbol?: string;
+  currencyLocale?: string;
+  restrictWorkerPdfDownload?: boolean;
+  defaultCustomColumns?: Array<{
+    id: string;
+    label: string;
+    type: 'EARNING' | 'DEDUCTION';
+  }>;
 }
 
 export type DeviceAttestationPlatform = 'PLAY_INTEGRITY' | 'APP_ATTEST' | 'WEB_ATTESTATION' | 'LEGACY_FINGERPRINT';
@@ -1063,6 +1087,13 @@ export interface MonthlyPayroll {
   workerName: string;
   workerDesignation: string;
   workerDepartment: string;
+  workerUan?: string;
+  workerBankAccountLast4?: string;
+  workerBankName?: string;
+  currencyCode?: string;
+  currencySymbol?: string;
+  currencyLocale?: string;
+  customColumns?: PayslipCustomColumn[];
   month: string;
   attendanceSummary: {
     totalDays: number;

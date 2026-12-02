@@ -11,9 +11,20 @@ const DB_VERSION = 2;
 /** Configurable threshold in milliseconds for marking an unsynced punch as stale (default 4 hours) */
 export const SYNC_STALE_THRESHOLD_MS = 4 * 60 * 60 * 1000;
 
+export interface FlushQueueResult {
+  success: boolean;
+  offline: boolean;
+  skippedEmpty: boolean;
+  syncedCount: number;
+  failedCount: number;
+  conflictCount: number;
+  remainingPendingCount: number;
+}
+
 export const syncService = {
   dbInstance: null as IDBDatabase | null,
   isSyncingNow: false,
+  autoSyncInitialized: false,
   queueCache: [] as OfflineQueueItem[],
   listeners: new Set<(items: OfflineQueueItem[]) => void>(),
 
@@ -455,6 +466,129 @@ export const syncService = {
     return { syncedCount, failedCount, conflictCount };
   },
 
+  // 8b. Explicit manual queue flush (used by Conditional "Sync Now" buttons)
+  async flushQueue(options?: { workerId?: string; tenantId?: string }): Promise<FlushQueueResult> {
+    const workerId = options?.workerId;
+    const tenantId = options?.tenantId;
+
+    const countScopedPending = (items: OfflineQueueItem[]): number => {
+      return items.filter((item) => {
+        const isPending =
+          item.syncStatus === 'PENDING_LOCAL' ||
+          item.syncStatus === 'SYNCING' ||
+          item.syncStatus === 'FAILED';
+        if (!isPending) return false;
+        if (workerId) {
+          const isWorkerEntity =
+            item.entityType === 'ATTENDANCE' || item.entityType === 'EXPENSE';
+          return isWorkerEntity && item.workerId === workerId;
+        }
+        return true;
+      }).length;
+    };
+
+    try {
+      const existingItems = await this.getQueueItems();
+
+      // Reconcile any PENDING_LOCAL expense claims stored locally that aren't yet in IndexedDB
+      if (tenantId && workerId) {
+        try {
+          const { expenseService } = await import('./expenseService');
+          const localClaims = expenseService
+            .getClaimsForWorker(tenantId, workerId)
+            .filter((c) => c.status === 'PENDING_LOCAL');
+          const queuedIds = new Set(
+            existingItems
+              .filter((i) => i.entityType === 'EXPENSE')
+              .map((i) => i.recordId)
+          );
+          for (const claim of localClaims) {
+            if (!queuedIds.has(claim.id)) {
+              await this.enqueueRecord(
+                'EXPENSE',
+                claim.id,
+                tenantId,
+                workerId,
+                claim.workerName,
+                claim
+              );
+            }
+          }
+        } catch (err) {
+          console.warn('[SyncManager] Expense claim reconciliation skipped:', err);
+        }
+      }
+
+      const itemsBefore = await this.getQueueItems();
+      const pendingBefore = countScopedPending(itemsBefore);
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return {
+          success: false,
+          offline: true,
+          skippedEmpty: pendingBefore === 0,
+          syncedCount: 0,
+          failedCount: 0,
+          conflictCount: 0,
+          remainingPendingCount: pendingBefore,
+        };
+      }
+
+      if (pendingBefore === 0) {
+        return {
+          success: true,
+          offline: false,
+          skippedEmpty: true,
+          syncedCount: 0,
+          failedCount: 0,
+          conflictCount: 0,
+          remainingPendingCount: 0,
+        };
+      }
+
+      // Reset any FAILED items in scope back to PENDING_LOCAL so manual Sync Now retries them
+      for (const item of itemsBefore) {
+        if (item.syncStatus === 'FAILED' && (!workerId || item.workerId === workerId)) {
+          item.syncStatus = 'PENDING_LOCAL';
+          item.attempts = 0;
+          item.lastError = undefined;
+          await this.updateItem(item);
+        }
+      }
+
+      const result = await this.syncPendingData();
+      const itemsAfter = await this.getQueueItems();
+      const remainingPendingCount = countScopedPending(itemsAfter);
+
+      const success =
+        result.failedCount === 0 &&
+        result.conflictCount === 0 &&
+        remainingPendingCount === 0;
+
+      return {
+        success,
+        offline: false,
+        skippedEmpty: false,
+        syncedCount: result.syncedCount,
+        failedCount: result.failedCount,
+        conflictCount: result.conflictCount,
+        remainingPendingCount,
+      };
+    } catch (error) {
+      console.error('[SyncManager] flushQueue failed:', error);
+      const itemsAfter = await this.getQueueItems().catch(() => [] as OfflineQueueItem[]);
+      return {
+        success: false,
+        offline: typeof navigator !== 'undefined' && !navigator.onLine,
+        skippedEmpty: false,
+        syncedCount: 0,
+        failedCount: 1,
+        conflictCount: 0,
+        remainingPendingCount: countScopedPending(itemsAfter),
+      };
+    }
+  },
+
   // 9. Manual Item Actions
   async retryItem(id: number): Promise<void> {
     const items = await this.getQueueItems();
@@ -537,6 +671,8 @@ export const syncService = {
 
   // Recovers pending entries on launch, requests persistent storage, binds network listeners
   async initAutoSync(): Promise<void> {
+    if (this.autoSyncInitialized) return;
+    this.autoSyncInitialized = true;
     await this.requestPersistentStorage();
     await this.initDB();
 

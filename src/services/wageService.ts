@@ -8,6 +8,7 @@ import {
   normalizeFlexibleDateString,
 } from './gratuityService';
 import { computeWorkerLoanRecoveries } from './PayrollEngine';
+import { extractBankAccountLast4, resolvePayslipCurrency } from '../utils/payslipFormatting';
 
 export interface PayrollExpenseIntegrationOptions {
   taxableExpenseAdditions?: number;
@@ -618,6 +619,9 @@ export const wageService = {
     const expenseExceedsSalary =
       taxFreeReimbursements > 0 && taxFreeReimbursements > Math.max(0, salaryNetPay);
 
+    const resolvedCurrency = resolvePayslipCurrency({ orgSettings });
+    const bankLast4 = extractBankAccountLast4(worker.bankDetails?.accountNumber);
+
     return {
       id: `payroll_${worker.id}_${month}`,
       tenantId: worker.tenantId,
@@ -625,6 +629,12 @@ export const wageService = {
       workerName: worker.name,
       workerDesignation: worker.designation,
       workerDepartment: worker.department,
+      ...(worker.uan ? { workerUan: worker.uan } : {}),
+      ...(bankLast4 ? { workerBankAccountLast4: bankLast4 } : {}),
+      ...(worker.bankDetails?.bankName ? { workerBankName: worker.bankDetails.bankName } : {}),
+      currencyCode: resolvedCurrency.code,
+      currencySymbol: resolvedCurrency.symbol,
+      currencyLocale: resolvedCurrency.locale,
       month,
       attendanceSummary: {
         totalDays: totalWorkingDays,

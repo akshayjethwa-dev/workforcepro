@@ -2605,6 +2605,10 @@ export const dbService = {
               ...(data.expensePolicy?.dailyLimitsPaise || {}),
             },
           },
+          currencyCode: data.currencyCode,
+          currencySymbol: data.currencySymbol,
+          currencyLocale: data.currencyLocale,
+          payslipConfig: data.payslipConfig,
         };
       }
     } catch (e) {

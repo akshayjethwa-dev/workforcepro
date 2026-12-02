@@ -1,11 +1,12 @@
 // src/components/WorkerExpenseQuickPanel.tsx
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
   Camera,
   CheckCircle2,
   Clock,
+  Loader2,
   Lock,
   Plus,
   Receipt,
@@ -25,6 +26,7 @@ import {
 } from '../services/expenseService';
 import { syncService } from '../services/syncService';
 import { OneTapExpenseModal } from './OneTapExpenseModal';
+import { useToast } from '../contexts/ToastContext';
 
 interface WorkerExpenseQuickPanelProps {
   tenantId: string;
@@ -40,13 +42,17 @@ export const WorkerExpenseQuickPanel: React.FC<WorkerExpenseQuickPanelProps> = (
   orgSettings,
   compact = false,
 }) => {
+  const { toast } = useToast();
   const [modalOpen, setModalOpen] = useState(false);
   const [claims, setClaims] = useState<ExpenseClaim[]>([]);
   const [notifications, setNotifications] = useState<ExpenseWorkerNotification[]>([]);
   const [syncing, setSyncing] = useState(false);
+  const [syncFailed, setSyncFailed] = useState(false);
+  const [showOfflineTooltip, setShowOfflineTooltip] = useState(false);
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const tooltipTimerRef = useRef<number | null>(null);
 
   const loadClaims = useCallback(() => {
     setClaims(expenseService.getClaimsForWorker(tenantId, worker.id));
@@ -61,7 +67,8 @@ export const WorkerExpenseQuickPanel: React.FC<WorkerExpenseQuickPanelProps> = (
     const onQueueChanged = () => loadClaims();
     const onOnline = () => {
       setIsOnline(true);
-      void syncService.syncPendingData().then(() => loadClaims());
+      setShowOfflineTooltip(false);
+      void syncService.flushQueue({ workerId: worker.id, tenantId }).then(() => loadClaims());
     };
     const onOffline = () => setIsOnline(false);
 
@@ -72,22 +79,54 @@ export const WorkerExpenseQuickPanel: React.FC<WorkerExpenseQuickPanelProps> = (
     window.addEventListener('offline', onOffline);
 
     return () => {
+      if (tooltipTimerRef.current) {
+        window.clearTimeout(tooltipTimerRef.current);
+      }
       window.removeEventListener('expenseClaimsChanged', onClaimsChanged);
       window.removeEventListener('expenseWorkerNotificationsChanged', onClaimsChanged);
       window.removeEventListener('offlineQueueChanged', onQueueChanged);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, [loadClaims]);
+  }, [loadClaims, tenantId, worker.id]);
 
   const pendingLocalCount = claims.filter((c) => c.status === 'PENDING_LOCAL').length;
 
+  const triggerOfflineTooltip = () => {
+    setShowOfflineTooltip(true);
+    if (tooltipTimerRef.current) {
+      window.clearTimeout(tooltipTimerRef.current);
+    }
+    tooltipTimerRef.current = window.setTimeout(() => {
+      setShowOfflineTooltip(false);
+    }, 4500);
+  };
+
   const handleManualSync = async () => {
-    if (!isOnline) return;
+    if (pendingLocalCount === 0 || syncing) return;
+    if (!isOnline || !navigator.onLine) {
+      triggerOfflineTooltip();
+      return;
+    }
+
+    setSyncFailed(false);
+    setShowOfflineTooltip(false);
     setSyncing(true);
     try {
-      await syncService.syncPendingData();
+      const res = await syncService.flushQueue({ workerId: worker.id, tenantId });
       loadClaims();
+      if (res.offline) {
+        triggerOfflineTooltip();
+      } else if (res.success) {
+        setSyncFailed(false);
+        if (!res.skippedEmpty) {
+          toast.success('All data synced.');
+        }
+      } else {
+        setSyncFailed(true);
+      }
+    } catch {
+      setSyncFailed(true);
     } finally {
       setSyncing(false);
     }
@@ -113,7 +152,7 @@ export const WorkerExpenseQuickPanel: React.FC<WorkerExpenseQuickPanelProps> = (
                 </h3>
                 {!isOnline && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/25 border border-amber-300/40 text-[10px] font-bold text-amber-100">
-                    <WifiOff size={10} /> Offline Queue Active
+                    <WifiOff size={10} /> Offline
                   </span>
                 )}
               </div>
@@ -175,7 +214,26 @@ export const WorkerExpenseQuickPanel: React.FC<WorkerExpenseQuickPanelProps> = (
 
       {/* Live Expense Claim Status Feed */}
       {claims.length > 0 && (
-        <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+        <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-visible">
+          {syncFailed && (
+            <div
+              role="alert"
+              className="px-4 py-2.5 bg-rose-600 text-white rounded-t-2xl flex items-center justify-between gap-2 text-xs font-semibold"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle size={14} className="shrink-0" />
+                <span>Sync failed. Please try again.</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSyncFailed(false)}
+                aria-label="Dismiss error"
+                className="p-1 rounded hover:bg-white/15 cursor-pointer"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
           <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2">
               <Receipt size={15} className="text-emerald-600" />
@@ -183,16 +241,41 @@ export const WorkerExpenseQuickPanel: React.FC<WorkerExpenseQuickPanelProps> = (
                 My Expense Claims ({claims.length})
               </h4>
             </div>
-            {pendingLocalCount > 0 && isOnline && (
-              <button
-                type="button"
-                onClick={() => void handleManualSync()}
-                disabled={syncing}
-                className="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-60"
-              >
-                <RefreshCw size={11} className={syncing ? 'animate-spin' : ''} />
-                <span>Sync {pendingLocalCount} Local</span>
-              </button>
+            {pendingLocalCount > 0 && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => void handleManualSync()}
+                  disabled={syncing}
+                  aria-disabled={!isOnline}
+                  title={
+                    !isOnline
+                      ? 'You are offline. Sync will happen automatically when you reconnect.'
+                      : `Sync Now (${pendingLocalCount})`
+                  }
+                  className="min-h-[36px] px-3 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {syncing ? (
+                    <>
+                      <Loader2 size={12} className="animate-spin" />
+                      <span>Syncing...</span>
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw size={12} />
+                      <span>Sync Now ({pendingLocalCount})</span>
+                    </>
+                  )}
+                </button>
+                {showOfflineTooltip && (
+                  <div
+                    role="tooltip"
+                    className="absolute right-0 top-full mt-2 w-64 p-3 rounded-xl bg-slate-900 text-white text-xs leading-relaxed shadow-xl border border-slate-700 z-50"
+                  >
+                    You are offline. Sync will happen automatically when you reconnect.
+                  </div>
+                )}
+              </div>
             )}
           </div>
 
@@ -224,9 +307,9 @@ export const WorkerExpenseQuickPanel: React.FC<WorkerExpenseQuickPanelProps> = (
                       {claim.statusMessage}
                     </p>
                     {hasPolicyWarning(claim) && (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-700 mt-0.5 mr-2">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-700 mt-0.5 mr-2">
                         <AlertTriangle size={11} />
-                        POLICY_WARNING: {claim.policyWarning?.bannerMessage || 'Exceeds daily limit'}
+                        Note: {claim.policyWarning?.bannerMessage || 'Exceeds daily limit'}
                       </span>
                     )}
                     {claim.taxClassification === 'TAXABLE' && (
@@ -274,12 +357,12 @@ export const WorkerExpenseQuickPanel: React.FC<WorkerExpenseQuickPanelProps> = (
                   {claim.status === 'PENDING_LOCAL' ? (
                     <>
                       <Clock size={10} />
-                      <span>PENDING_LOCAL</span>
+                      <span>Waiting to sync</span>
                     </>
                   ) : claim.status === 'PENDING_FINANCE' ? (
                     <>
                       <CheckCircle2 size={10} />
-                      <span>PENDING_FINANCE</span>
+                      <span>Under review</span>
                     </>
                   ) : claim.status === 'PAID' ? (
                     <>

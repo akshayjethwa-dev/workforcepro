@@ -1,25 +1,38 @@
 // src/components/OfflineBanner.tsx
-import React, { useState, useEffect } from 'react';
-import { 
-  WifiOff, 
-  RefreshCw, 
-  CheckCircle2, 
-  AlertTriangle, 
-  Database, 
-  Clock, 
-  HardDrive 
+import React, { useState, useEffect, useRef } from 'react';
+import { useLocation } from 'react-router-dom';
+import {
+  WifiOff,
+  RefreshCw,
+  AlertTriangle,
+  Database,
+  Clock,
+  HardDrive,
+  Loader2,
+  X,
 } from 'lucide-react';
 import { syncService, SYNC_STALE_THRESHOLD_MS } from '../services/syncService';
 import { OfflineQueueItem } from '../types/index';
 import { OfflineQueueModal } from './OfflineQueueModal';
 import { triggerFrontlineHaptic } from '../utils/frontlineTouch';
+import { useToast } from '../contexts/ToastContext';
 
 export const OfflineBanner: React.FC = () => {
+  const location = useLocation();
+  const { toast } = useToast();
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [queueItems, setQueueItems] = useState<OfflineQueueItem[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [showSuccessMessage, setShowSuccessMessage] = useState(false);
+  const [syncFailed, setSyncFailed] = useState(false);
+  const [showOfflineTooltip, setShowOfflineTooltip] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const tooltipTimerRef = useRef<number | null>(null);
+
+  // WorkerMagicLinkPortalView renders its own dedicated Sync Now (N), tooltip, and error banner
+  const isWorkerPortalRoute =
+    /^\/w(\/|$)/i.test(location.pathname) ||
+    new URLSearchParams(location.search).has('w') ||
+    new URLSearchParams(location.search).has('token');
 
   useEffect(() => {
     syncService.initAutoSync();
@@ -30,16 +43,15 @@ export const OfflineBanner: React.FC = () => {
 
     const handleOnline = () => {
       setIsOffline(false);
-      syncService.syncPendingData();
+      setShowOfflineTooltip(false);
+      syncService.flushQueue();
     };
     const handleOffline = () => setIsOffline(true);
 
-    const handleSyncStatus = (e: any) => {
-      const { syncing, count } = e.detail;
-      setIsSyncing(syncing);
-      if (!syncing && count === 0 && queueItems.length > 0) {
-        setShowSuccessMessage(true);
-        setTimeout(() => setShowSuccessMessage(false), 3000);
+    const handleSyncStatus = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail && typeof detail.syncing === 'boolean') {
+        setIsSyncing(detail.syncing);
       }
     };
 
@@ -51,12 +63,19 @@ export const OfflineBanner: React.FC = () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('syncStatus', handleSyncStatus);
+      if (tooltipTimerRef.current) {
+        window.clearTimeout(tooltipTimerRef.current);
+      }
       unsubscribe();
     };
-  }, [queueItems.length]);
+  }, []);
+
+  if (isWorkerPortalRoute) {
+    return null;
+  }
 
   const pendingItems = queueItems.filter(
-    (i) => i.syncStatus === 'PENDING_LOCAL' || i.syncStatus === 'SYNCING'
+    (i) => i.syncStatus === 'PENDING_LOCAL' || i.syncStatus === 'SYNCING' || i.syncStatus === 'FAILED'
   );
   const failedItems = queueItems.filter(
     (i) => i.syncStatus === 'FAILED' || i.syncStatus === 'CONFLICT'
@@ -65,100 +84,187 @@ export const OfflineBanner: React.FC = () => {
     syncService.isItemStale(i, SYNC_STALE_THRESHOLD_MS)
   );
 
-  // Don't render banner if online and nothing is pending/failed
-  if (!isOffline && pendingItems.length === 0 && failedItems.length === 0 && !isSyncing && !showSuccessMessage) {
+  // Don't render banner if online and nothing is pending/failed/error
+  if (!isOffline && pendingItems.length === 0 && failedItems.length === 0 && !isSyncing && !syncFailed) {
     return null;
   }
 
-  const handleManualSync = (e: React.MouseEvent) => {
+  const triggerOfflineTooltip = () => {
+    setShowOfflineTooltip(true);
+    if (tooltipTimerRef.current) {
+      window.clearTimeout(tooltipTimerRef.current);
+    }
+    tooltipTimerRef.current = window.setTimeout(() => {
+      setShowOfflineTooltip(false);
+    }, 4500);
+  };
+
+  const handleManualSync = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (pendingItems.length === 0 || isSyncing) return;
     triggerFrontlineHaptic('light');
-    syncService.syncPendingData();
+
+    if (isOffline || !navigator.onLine) {
+      triggerOfflineTooltip();
+      return;
+    }
+
+    setSyncFailed(false);
+    setShowOfflineTooltip(false);
+    setIsSyncing(true);
+    try {
+      const res = await syncService.flushQueue();
+      if (res.offline) {
+        triggerOfflineTooltip();
+      } else if (res.success) {
+        setSyncFailed(false);
+        if (!res.skippedEmpty) {
+          toast.success('All data synced.');
+        }
+      } else {
+        setSyncFailed(true);
+      }
+    } catch {
+      setSyncFailed(true);
+    } finally {
+      setIsSyncing(false);
+    }
   };
 
   return (
     <>
       <aside
-        aria-label="Offline Sync Status Banner"
-        className="fixed top-0 left-0 right-0 z-50 flex justify-center w-full px-3 pt-2 pointer-events-none"
+        aria-label="Offline connection notice"
+        className="fixed top-0 left-0 right-0 z-50 flex flex-col items-center gap-2 w-full px-3 pt-2 pointer-events-none"
       >
-        <div
-          role="status"
-          className="bg-slate-900/95 backdrop-blur-md text-white rounded-2xl shadow-2xl border-2 border-slate-700 pointer-events-auto px-4 py-2.5 flex items-center justify-between gap-3 max-w-2xl w-full transition-all duration-300 text-xs"
-        >
-          {/* Status Icon & Message */}
-          <div className="flex items-center gap-2.5 min-w-0">
-            {showSuccessMessage ? (
-              <div className="flex items-center text-emerald-400 font-bold gap-2">
-                <CheckCircle2 size={18} className="shrink-0" />
-                <span>All offline records confirmed on server!</span>
-              </div>
-            ) : isSyncing ? (
-              <div className="flex items-center text-blue-400 font-bold gap-2 min-w-0">
-                <RefreshCw size={18} className="animate-spin shrink-0" />
-                <span className="truncate">Syncing {pendingItems.length} records to server...</span>
-              </div>
-            ) : isOffline ? (
-              <div className="flex items-center text-amber-400 font-bold gap-2 min-w-0">
-                <WifiOff size={18} className="shrink-0" />
-                <span className="truncate">Offline Mode (IndexedDB Queue Active)</span>
-                {pendingItems.length > 0 && (
-                  <span className="px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 font-mono text-[10px] border border-amber-400/40 shrink-0">
-                    {pendingItems.length} Saved on Device
-                  </span>
-                )}
-              </div>
-            ) : failedItems.length > 0 ? (
-              <div className="flex items-center text-rose-400 font-bold gap-2 min-w-0">
-                <AlertTriangle size={18} className="shrink-0" />
-                <span className="truncate">{failedItems.length} punches need supervisor resolution</span>
-              </div>
-            ) : (
-              <div className="flex items-center text-slate-300 font-bold gap-2 min-w-0">
-                <HardDrive size={18} className="text-amber-400 shrink-0" />
-                <span className="truncate">{pendingItems.length} records waiting to sync</span>
-              </div>
-            )}
-
-            {/* Shift Threshold Alert (>4h unsynced) */}
-            {staleItems.length > 0 && (
-              <span className="hidden sm:inline-flex items-center gap-1 font-mono font-black text-[10px] px-2 py-0.5 rounded-lg bg-rose-600 text-white animate-pulse shrink-0">
-                <Clock size={11} />
-                <span>{staleItems.length} &gt;4h Alert</span>
-              </span>
-            )}
-          </div>
-
-          {/* Action Buttons (>= 40px min height) */}
-          <div className="flex items-center gap-2 shrink-0">
-            {!isOffline && pendingItems.length > 0 && (
-              <button
-                type="button"
-                onClick={handleManualSync}
-                disabled={isSyncing}
-                className="min-h-[36px] px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-500 active:scale-95 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              >
-                <RefreshCw size={13} className={isSyncing ? 'animate-spin' : ''} />
-                <span className="hidden sm:inline">Sync Now</span>
-              </button>
-            )}
-
+        {syncFailed && (
+          <div
+            role="alert"
+            className="bg-rose-600 text-white rounded-2xl shadow-xl pointer-events-auto px-4 py-2.5 flex items-center justify-between gap-3 max-w-2xl w-full text-xs"
+          >
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertTriangle size={16} className="shrink-0" />
+              <span>Sync failed. Please try again.</span>
+            </div>
             <button
               type="button"
-              onClick={() => {
-                triggerFrontlineHaptic('light');
-                setIsModalOpen(true);
-              }}
-              className="min-h-[36px] px-3 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 hover:text-white font-bold text-xs flex items-center gap-1.5 border border-slate-600 cursor-pointer"
+              onClick={() => setSyncFailed(false)}
+              aria-label="Dismiss sync error"
+              className="p-1 rounded-lg hover:bg-white/15 cursor-pointer"
             >
-              <Database size={13} />
-              <span>Queue ({queueItems.length})</span>
+              <X size={14} />
             </button>
           </div>
-        </div>
+        )}
+
+        {(isOffline || pendingItems.length > 0 || failedItems.length > 0 || isSyncing) && (
+          <div
+            role="status"
+            className="bg-slate-900/95 backdrop-blur-md text-white rounded-2xl shadow-2xl border border-slate-700 pointer-events-auto px-4 py-2.5 flex items-center justify-between gap-3 max-w-2xl w-full transition-all duration-300 text-xs"
+          >
+            {/* Status Icon & Message */}
+            <div className="flex items-center gap-2.5 min-w-0">
+              {isSyncing ? (
+                <div className="flex items-center text-blue-400 font-semibold gap-2 min-w-0">
+                  <Loader2 size={16} className="animate-spin shrink-0" />
+                  <span className="truncate">
+                    Syncing {pendingItems.length} saved {pendingItems.length === 1 ? 'item' : 'items'}...
+                  </span>
+                </div>
+              ) : isOffline ? (
+                <div className="flex items-center text-amber-400 font-semibold gap-2 min-w-0">
+                  <WifiOff size={18} className="shrink-0" />
+                  <span className="truncate">You&apos;re offline</span>
+                </div>
+              ) : failedItems.length > 0 ? (
+                <div className="flex items-center text-rose-400 font-semibold gap-2 min-w-0">
+                  <AlertTriangle size={18} className="shrink-0" />
+                  <span className="truncate">
+                    {failedItems.length} {failedItems.length === 1 ? 'entry needs' : 'entries need'} manager review
+                  </span>
+                </div>
+              ) : (
+                <div className="flex items-center text-slate-200 font-semibold gap-2 min-w-0">
+                  <HardDrive size={18} className="text-amber-400 shrink-0" />
+                  <span className="truncate">
+                    {pendingItems.length} {pendingItems.length === 1 ? 'item' : 'items'} waiting to sync
+                  </span>
+                </div>
+              )}
+
+              {/* Shift Threshold Alert (>4h unsynced) */}
+              {staleItems.length > 0 && (
+                <span className="hidden sm:inline-flex items-center gap-1 font-semibold text-[11px] px-2 py-0.5 rounded-lg bg-rose-600 text-white shrink-0">
+                  <Clock size={11} />
+                  <span>{staleItems.length} waiting &gt;4h</span>
+                </span>
+              )}
+            </div>
+
+            {/* Action Buttons */}
+            <div className="flex items-center gap-2 shrink-0">
+              {pendingItems.length > 0 && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={handleManualSync}
+                    disabled={isSyncing}
+                    aria-disabled={isOffline}
+                    title={
+                      isOffline
+                        ? 'You are offline. Sync will happen automatically when you reconnect.'
+                        : `Sync Now (${pendingItems.length})`
+                    }
+                    className={`min-h-[38px] px-3 py-1.5 rounded-xl font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60 ${
+                      isOffline
+                        ? 'bg-slate-700 hover:bg-slate-600 text-slate-200'
+                        : 'bg-blue-600 hover:bg-blue-500 active:scale-95 text-white'
+                    }`}
+                  >
+                    {isSyncing ? (
+                      <>
+                        <Loader2 size={13} className="animate-spin" />
+                        <span>Syncing...</span>
+                      </>
+                    ) : (
+                      <>
+                        <RefreshCw size={13} />
+                        <span>Sync Now ({pendingItems.length})</span>
+                      </>
+                    )}
+                  </button>
+
+                  {showOfflineTooltip && (
+                    <div
+                      role="tooltip"
+                      className="absolute right-0 top-full mt-2 w-64 p-3 rounded-xl bg-slate-950 text-white text-xs leading-relaxed shadow-xl border border-slate-700 z-50"
+                    >
+                      You are offline. Sync will happen automatically when you reconnect.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {queueItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerFrontlineHaptic('light');
+                    setIsModalOpen(true);
+                  }}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 hover:text-white font-semibold text-xs flex items-center gap-1.5 border border-slate-600 cursor-pointer"
+                >
+                  <Database size={13} />
+                  <span>View ({queueItems.length})</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </aside>
 
       <OfflineQueueModal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} />
     </>
   );
 };
+

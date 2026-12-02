@@ -286,6 +286,13 @@ function normalizePayrollRecord(
     workerName: raw.workerName || '',
     workerDesignation: raw.workerDesignation || raw.designation || '',
     workerDepartment: raw.workerDepartment || raw.department || '',
+    workerUan: raw.workerUan || raw.uan || undefined,
+    workerBankAccountLast4: raw.workerBankAccountLast4 || undefined,
+    workerBankName: raw.workerBankName || undefined,
+    currencyCode: raw.currencyCode || undefined,
+    currencySymbol: raw.currencySymbol || undefined,
+    currencyLocale: raw.currencyLocale || undefined,
+    customColumns: Array.isArray(raw.customColumns) ? raw.customColumns : undefined,
     month,
     attendanceSummary: {
       totalDays,
@@ -315,6 +322,9 @@ function normalizePayrollRecord(
     deductions: {
       ...rawDeductions,
       advances,
+      ...(typeof rawDeductions.loanRecovery === 'number'
+        ? { loanRecovery: toNumber(rawDeductions.loanRecovery) }
+        : {}),
       processingFee,
       canteen,
       total: deductionsTotal,
@@ -549,6 +559,10 @@ export const workerPortalDataService = {
               geofencePolicy: data.geofencePolicy,
               maxGpsAccuracyMeters: data.maxGpsAccuracyMeters,
               allowLowAccuracy: data.allowLowAccuracy,
+              currencyCode: data.currencyCode,
+              currencySymbol: data.currencySymbol,
+              currencyLocale: data.currencyLocale,
+              payslipConfig: data.payslipConfig,
             };
           }
         } catch (error) {
@@ -556,6 +570,35 @@ export const workerPortalDataService = {
         }
       })(),
     ]);
+
+    // Demo-tenant local fallback so Magic Link previews mirror manager branding & currency settings
+    if (tenantId === 'demo-tenant-id' && typeof window !== 'undefined') {
+      if (!branding) {
+        try {
+          const cachedBranding = window.localStorage.getItem(`tenant_branding_${tenantId}`);
+          if (cachedBranding) {
+            const parsed = JSON.parse(cachedBranding);
+            branding = {
+              appName: parsed.appName || 'WorkForce Pro',
+              primaryColor: parsed.primaryColor || '#2563eb',
+              logoUrl: parsed.logoUrl || undefined,
+            };
+          }
+        } catch {
+          // ignore localStorage errors
+        }
+      }
+      if (!orgSettings) {
+        try {
+          const cachedSettings = window.localStorage.getItem(`demo_settings_${tenantId}`);
+          if (cachedSettings) {
+            orgSettings = JSON.parse(cachedSettings) as OrgSettings;
+          }
+        } catch {
+          // ignore localStorage errors
+        }
+      }
+    }
 
     return { branding, orgSettings };
   },
@@ -622,6 +665,42 @@ export const workerPortalDataService = {
           PortalFirestoreOperationType.LIST,
           LEGACY_PAYROLLS_COLLECTION
         );
+      }
+
+      // Demo-tenant local fallback: read only real payrolls saved by the manager (never fabricates unrun months)
+      if (tenantId === 'demo-tenant-id' && typeof window !== 'undefined') {
+        try {
+          const demoMatched: MonthlyPayroll[] = [];
+          for (let i = 0; i < window.localStorage.length; i++) {
+            const key = window.localStorage.key(i);
+            if (!key || !key.startsWith('demo_payrolls_')) continue;
+            const rawList = window.localStorage.getItem(key);
+            if (!rawList) continue;
+            const parsed = JSON.parse(rawList);
+            if (!Array.isArray(parsed)) continue;
+            parsed.forEach((item: Record<string, any>) => {
+              if (item && item.workerId === workerId && !item.deletedAt) {
+                demoMatched.push(
+                  normalizePayrollRecord(item.id || `${key}_${workerId}`, item, tenantId, workerId)
+                );
+              }
+            });
+          }
+          if (demoMatched.length > 0) {
+            demoMatched.sort((a, b) =>
+              extractPayPeriodSortKey(b as Record<string, any>).localeCompare(
+                extractPayPeriodSortKey(a as Record<string, any>)
+              )
+            );
+            return {
+              latest: demoMatched[0],
+              history: demoMatched,
+              sourceCollection: 'payroll_records',
+            };
+          }
+        } catch {
+          // ignore localStorage parse errors
+        }
       }
 
       return {

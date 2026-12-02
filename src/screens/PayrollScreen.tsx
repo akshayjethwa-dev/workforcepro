@@ -5,13 +5,15 @@ import { ShieldAlert, GitMerge, AlertCircle, Sparkles, Calculator, Shield, FileC
 import React, { useState, useMemo, useEffect } from 'react';
 import { IndianRupee, FileText, Download, CheckCircle, Clock, AlertTriangle, ChevronRight, User, Users, LayoutGrid, List } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { useTheme } from '../contexts/ThemeContext';
 import { useToast } from '../contexts/ToastContext';
 import { dbService } from '../services/db';
 import { wageService } from '../services/wageService';
 import { PayrollEngine, formatInrWhole } from '../services/PayrollEngine';
 import { statutoryEngine, StatutoryEngine } from '../services/statutoryEngine';
 import { MonthlyPayroll, Worker, AttendanceRecord, Advance, OrgSettings, WageComplianceAudit, ActiveLoan } from '../types/index';
-import { Payslip } from '../components/Payslip';
+import { PayslipTemplate } from '../components/shared/PayslipTemplate';
+import { applyCustomColumnsToPayroll } from '../utils/payslipFormatting';
 import { BulkLoanLedgerImportModal } from '../components/BulkLoanLedgerImportModal';
 import { StatutoryTraceModal } from '../components/StatutoryTraceModal';
 import { TaxDeclarationModal } from '../components/TaxDeclarationModal';
@@ -49,6 +51,7 @@ interface PayrollScreenProps {
 
 export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
   const { profile, limits } = useAuth();
+  const { effectiveBranding } = useTheme();
   const { toast } = useToast();
   const [selectedPayroll, setSelectedPayroll] = useState<MonthlyPayroll | null>(null);
   const [workers, setWorkers] = useState<Worker[]>([]);
@@ -292,7 +295,7 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
       // PayrollEngine authoritatively queries APPROVED expense claims for the pay period:
       // - Tax-Free claims added after Net Salary under "Reimbursements (Tax-Free)"
       // - Finance-flagged TAXABLE claims added into Gross Taxable Salary
-      return PayrollEngine.calculateMonthlyPayroll(
+      const calculated = PayrollEngine.calculateMonthlyPayroll(
         worker,
         currentMonthStr,
         attendanceHistory,
@@ -300,8 +303,29 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
         settings || { shifts: [], enableBreakTracking: false },
         activeLoans
       );
+
+      // Preserve any manager-added custom payslip columns (e.g., Loan Recovery, Bonus) on draft saves
+      if (alreadySaved?.customColumns && alreadySaved.customColumns.length > 0) {
+        return applyCustomColumnsToPayroll(calculated, alreadySaved.customColumns);
+      }
+
+      return calculated;
     });
   }, [workers, currentMonthStr, attendanceHistory, advances, activeLoans, settings, savedPayrolls, profile, expenseRevision]);
+
+  const handleUpdateSelectedPayroll = async (updatedPayroll: MonthlyPayroll) => {
+    setSelectedPayroll(updatedPayroll);
+    setSavedPayrolls((prev) => {
+      const idx = prev.findIndex((p) => p.workerId === updatedPayroll.workerId);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = updatedPayroll;
+        return copy;
+      }
+      return [...prev, updatedPayroll];
+    });
+    await dbService.saveMonthlyPayroll(updatedPayroll);
+  };
 
   const handleMarkAsPaid = async (payroll: MonthlyPayroll, e: React.MouseEvent) => {
     e.stopPropagation(); 
@@ -2452,14 +2476,33 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
         </>
       )}
 
-      {selectedPayroll && (
-        <Payslip 
-          data={selectedPayroll} 
-          companyName={profile?.companyName || 'Factory Admin'}
-          siteAddress={siteAddress}
-          onClose={() => setSelectedPayroll(null)} 
-        />
-      )}
+      {selectedPayroll && (() => {
+        const selectedWorkerObj = workers.find((w) => w.id === selectedPayroll.workerId) || null;
+        return (
+          <PayslipTemplate
+            data={selectedPayroll}
+            companyName={effectiveBranding.appName || profile?.companyName || 'Factory Admin'}
+            companyLogoUrl={effectiveBranding.logoUrl}
+            brandPrimaryColor={effectiveBranding.primaryColor}
+            siteAddress={siteAddress}
+            worker={selectedWorkerObj}
+            orgSettings={settings}
+            readOnly={false}
+            variant="modal"
+            isProvisional={selectedPayroll.status === 'DRAFT'}
+            onUpdatePayroll={handleUpdateSelectedPayroll}
+            onEditWorkerWage={
+              selectedWorkerObj
+                ? () => {
+                    setSelectedPayroll(null);
+                    setEditingWageWorker(selectedWorkerObj);
+                  }
+                : undefined
+            }
+            onClose={() => setSelectedPayroll(null)}
+          />
+        );
+      })()}
 
       {/* STATUTORY CALCULATION TRACE MODAL */}
       <StatutoryTraceModal

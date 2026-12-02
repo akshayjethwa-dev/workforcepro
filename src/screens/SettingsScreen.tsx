@@ -41,6 +41,7 @@ import {
   getZonesForState,
   SCHEDULED_EMPLOYMENT_CATEGORIES,
 } from '../services/minimumWageDatabase';
+import { SUPPORTED_CURRENCIES, resolvePayslipCurrency } from '../utils/payslipFormatting';
 
 import { doc, updateDoc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '../lib/firebase';
@@ -676,6 +677,88 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ mode = 'PRIMARY'
                     />
                   </div>
                 </div>
+
+                {settings && (() => {
+                  const activeCurrency = resolvePayslipCurrency({ orgSettings: settings });
+                  return (
+                    <>
+                      <div>
+                        <label className="text-xs font-semibold text-slate-600 mb-1.5 block">
+                          Payslip &amp; Payroll Currency
+                        </label>
+                        <div className="relative">
+                          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                            <Globe className="h-4 w-4 text-slate-400" />
+                          </div>
+                          <select
+                            className="w-full pl-10 p-3 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-blue-600 focus:bg-white outline-none text-slate-900 min-h-11 transition-colors cursor-pointer"
+                            value={activeCurrency.code}
+                            onChange={(e) => {
+                              const picked =
+                                SUPPORTED_CURRENCIES.find((c) => c.code === e.target.value) ||
+                                SUPPORTED_CURRENCIES[0];
+                              setSettings((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      currencyCode: picked.code,
+                                      currencySymbol: picked.symbol,
+                                      currencyLocale: picked.locale,
+                                      payslipConfig: {
+                                        ...(prev.payslipConfig || {}),
+                                        currencyCode: picked.code,
+                                        currencySymbol: picked.symbol,
+                                        currencyLocale: picked.locale,
+                                      },
+                                    }
+                                  : null
+                              );
+                            }}
+                          >
+                            {SUPPORTED_CURRENCIES.map((c) => (
+                              <option key={c.code} value={c.code}>
+                                {c.code} — {c.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Applied identically to both Manager Payroll payslips and Worker Magic Link portals.
+                        </p>
+                      </div>
+
+                      <div className="flex items-start gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                        <input
+                          id="restrict-worker-pdf-toggle"
+                          type="checkbox"
+                          className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          checked={Boolean(settings.payslipConfig?.restrictWorkerPdfDownload)}
+                          onChange={(e) =>
+                            setSettings((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    payslipConfig: {
+                                      ...(prev.payslipConfig || {}),
+                                      restrictWorkerPdfDownload: e.target.checked,
+                                    },
+                                  }
+                                : null
+                            )
+                          }
+                        />
+                        <label htmlFor="restrict-worker-pdf-toggle" className="cursor-pointer">
+                          <span className="text-xs font-semibold text-slate-900 block">
+                            Restrict PDF Download &amp; Print on Worker Payslips
+                          </span>
+                          <span className="text-[11px] text-slate-500 block mt-0.5 leading-relaxed">
+                            Workers can inspect their full payslip read-only via Magic Link, but Download PDF, Share, and Print actions are hidden.
+                          </span>
+                        </label>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
               <div className="mt-6 pt-5 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

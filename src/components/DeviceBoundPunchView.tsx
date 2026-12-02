@@ -1637,9 +1637,8 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
             <h1 className="font-bold text-sm tracking-tight text-slate-900 leading-tight">
               {tenantBranding.appName}
             </h1>
-            <div className="flex items-center gap-1.5 text-[11px] text-emerald-600 font-semibold">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-              <span>Device-Bound Field Punch</span>
+            <div className="text-[11px] text-slate-500 font-medium">
+              Daily Check-In
             </div>
           </div>
         </div>
@@ -1700,13 +1699,10 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
           </div>
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="font-bold text-xs text-white">Native App Required for Background Route Sharing</span>
-              <span className="px-1.5 py-0.2 rounded font-mono text-[9px] bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                PWA Browser Notice
-              </span>
+              <span className="font-bold text-xs text-white">Install the mobile app for automatic updates</span>
             </div>
             <p className="text-[11px] text-slate-300 mt-1 leading-relaxed">
-              Web browsers cannot reliably collect background GPS while your phone screen is locked. Shift tracking will record punches, but continuous 8-minute breadcrumbs require the installed Android APK.
+              Web browsers pause location updates when your screen is locked. You can still check in and out here anytime.
             </p>
           </div>
         </div>
@@ -1736,17 +1732,16 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
                 <div className="flex items-center gap-2">
                   <span className="font-extrabold text-xs text-white">
                     {activeShiftSession.status === 'PAUSED_BREAK' 
-                      ? 'Tracking Paused — On Break' 
+                      ? 'Paused — On Break' 
                       : activeShiftSession.status === 'PAUSED_PRIVACY'
-                        ? 'Privacy Pause Active'
-                        : `Location sharing ON — shift started ${new Date(activeShiftSession.startedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`}
+                        ? 'Location Sharing Paused'
+                        : `Shift active since ${new Date(activeShiftSession.startedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`}
                   </span>
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
                 </div>
                 <div className="text-[11px] text-white/80 font-medium flex items-center gap-2 mt-0.5">
                   <span>{activeShiftSession.siteName}</span>
                   <span>&bull;</span>
-                  <span>{activeShiftSession.lastMotionStatus === 'MOVING' ? 'Moving (8m cadence)' : 'Stationary (30m cadence)'}</span>
+                  <span>{activeShiftSession.lastMotionStatus === 'MOVING' ? 'On the move' : 'At worksite'}</span>
                 </div>
               </div>
             </div>
@@ -1761,7 +1756,7 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
           <div className="p-2.5 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
               <Shield size={12} className="text-blue-600" />
-              <span>Android Doze protected (~8–9m wake)</span>
+              <span>Active during your shift</span>
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -2012,17 +2007,17 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
             <Lock size={18} className="text-rose-600 shrink-0 mt-0.5" />
             <div>
               <h4 className="font-bold text-xs uppercase tracking-wider text-rose-800">
-                This Punch Link Has Expired
+                This Check-In Link Has Expired
               </h4>
               <p className="text-xs text-rose-700 mt-0.5 leading-relaxed">
-                Your direct punch link has exceeded its validity window. Tapping below sends an instant renewal ticket to your supervisor's E3 Inbox.
+                This link is no longer active. Tap below to ask your manager for a new one.
               </p>
             </div>
           </div>
           {renewalRequested ? (
             <div className="p-2.5 bg-emerald-100 text-emerald-800 text-xs font-bold rounded-xl flex items-center gap-2">
               <CheckCircle2 size={15} className="text-emerald-600" />
-              <span>Request sent to manager's E3 Inbox! You will receive a new link.</span>
+              <span>Request sent to your manager. You will receive a new link soon.</span>
             </div>
           ) : (
             <button
@@ -2045,10 +2040,10 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
             <AlertOctagon size={20} className="text-rose-600 shrink-0 mt-0.5" />
             <div>
               <h4 className="font-bold text-xs uppercase tracking-wider text-rose-800">
-                Mock GPS Location Blocked (API Layer)
+                Fake Location Detected
               </h4>
               <p className="text-xs text-rose-700 mt-0.5 leading-relaxed">
-                Spoofed or simulated GPS was detected and blocked. The blocked attempt has been logged in the E9 Anomaly Engine. Please turn off mock location apps.
+                A mock location app was detected on your phone. Please turn it off and try again with your real location.
               </p>
             </div>
           </div>
@@ -2105,9 +2100,9 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
         <div className="mb-3 p-3 bg-blue-50 border border-blue-200 text-blue-950 text-xs rounded-2xl flex items-start gap-2">
           <Info size={16} className="text-blue-600 shrink-0 mt-0.5" />
           <div>
-            <span className="font-bold text-blue-900">Camera Unavailable (Fallback Mode Active):</span>
+            <span className="font-bold text-blue-900">Camera unavailable</span>
             <p className="text-[11px] text-blue-800 mt-0.5">
-              Live selfie could not be captured. Your punch will be recorded with <strong>VERIFICATION_PENDING</strong> and routed to your supervisor. You are not blocked.
+              We could not take a photo right now. Your check-in will still be saved and sent to your manager to confirm.
             </p>
           </div>
         </div>
@@ -2210,12 +2205,12 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
                 <MapPin size={13} className={isLocationConsentActive ? 'text-emerald-600 shrink-0' : 'text-amber-600 shrink-0'} />
                 <span className="truncate font-medium">
                   {isLocationConsentActive 
-                    ? (locationStatus.siteName || locationStatus.address || 'Locating Geofence...') 
-                    : 'PUNCH_ONLY (Consent Withdrawn)'}
+                    ? (locationStatus.siteName || locationStatus.address || 'Finding your worksite...') 
+                    : 'Location sharing off'}
                 </span>
               </div>
               <span className="font-mono font-bold text-slate-700 shrink-0 pl-2">
-                {isLocationConsentActive ? `±${locationStatus.accuracy || 15}m` : 'No GPS'}
+                {isLocationConsentActive ? `±${locationStatus.accuracy || 15}m` : 'Off'}
               </span>
             </div>
           </div>
@@ -2225,11 +2220,10 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
             <div className="flex items-center justify-between text-xs text-slate-300 mb-2">
               <span className="flex items-center gap-1.5 font-bold text-white">
                 <Camera size={14} className="text-blue-400" />
-                <span>On-Device Selfie &amp; Liveness</span>
+                <span>Photo Check-In</span>
               </span>
-              <span className="text-[11px] font-mono text-emerald-400 flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                <span>{capturedPhoto ? 'Photo Ready' : 'Live Camera'}</span>
+              <span className="text-[11px] font-medium text-emerald-400">
+                {capturedPhoto ? 'Photo Ready' : 'Camera Ready'}
               </span>
             </div>
 
@@ -2290,53 +2284,55 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
 
             {/* Site Geofence & Dwell status */}
             <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-300 bg-slate-800/80 p-2 rounded-xl">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 min-w-0">
                 <Compass size={13} className="text-emerald-400 shrink-0" />
                 <span className="truncate">
-                  {locationStatus.siteName || 'Plant #1 Geofence Verified'}
+                  {locationStatus.siteName || 'Worksite verified'}
                 </span>
               </div>
-              <span className="text-[10px] text-emerald-400 font-bold font-mono">
-                Hysteresis ±10% Active
+              <span className="text-[10px] text-emerald-400 font-semibold shrink-0 pl-2">
+                Site location verified
               </span>
             </div>
           </div>
 
-          {/* LIVE GEOFENCE AUTO-PUNCH MONITOR (KEY AC 1, 2, 4, 6) */}
+          {/* LIVE GEOFENCE AUTO-PUNCH MONITOR */}
           <div className="bg-white rounded-3xl p-4 border border-slate-200 text-xs shadow-xs space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
-                <Radio size={15} className={dwellStatus?.inside ? "text-emerald-600 animate-pulse" : "text-slate-400"} />
-                <span className="font-extrabold text-slate-900 text-xs">Geofence Auto-Punch</span>
+                <Radio size={15} className={dwellStatus?.inside ? "text-emerald-600" : "text-slate-400"} />
+                <span className="font-bold text-slate-900 text-sm">Automatic Site Check-In</span>
               </div>
               <div className="flex items-center gap-2">
-                <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                <span className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${
                   !isAutoPunchEntitled 
                     ? 'bg-amber-100 text-amber-800' 
                     : dwellStatus?.inside 
                     ? 'bg-emerald-100 text-emerald-800' 
                     : 'bg-slate-100 text-slate-600'
                 }`}>
-                  {!isAutoPunchEntitled ? 'Free Tier (Gated)' : dwellStatus?.inside ? 'Inside Perimeter' : 'Monitoring Geofence'}
+                  {!isAutoPunchEntitled ? 'Not enabled' : dwellStatus?.inside ? 'At worksite' : 'Checking location'}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setShowEventsAuditModal(true)}
-                  className="text-[11px] font-bold text-blue-600 hover:underline"
-                >
-                  Audit Log ({geofenceEvents.length})
-                </button>
+                {!embedded && (
+                  <button
+                    type="button"
+                    onClick={() => setShowEventsAuditModal(true)}
+                    className="text-[11px] font-semibold text-blue-600 hover:underline"
+                  >
+                    History ({geofenceEvents.length})
+                  </button>
+                )}
               </div>
             </div>
 
             {dwellStatus ? (
               <div className="space-y-1.5 pt-1">
-                <div className="flex justify-between text-[11px] text-slate-600">
+                <div className="flex justify-between text-xs text-slate-600">
                   <span className="font-medium">{dwellStatus.siteName}</span>
-                  <span className="font-mono font-bold text-slate-800">
+                  <span className="font-semibold text-slate-800">
                     {dwellStatus.inside 
-                      ? `${dwellStatus.secondsRemaining}s to auto-clock (${dwellStatus.dwellMinutes}m dwell)` 
-                      : 'Outside Enter Radius'}
+                      ? `Checking in automatically in ${dwellStatus.secondsRemaining}s` 
+                      : 'Outside worksite area'}
                   </span>
                 </div>
                 <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
@@ -2345,46 +2341,48 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
                     style={{ width: `${dwellStatus.inside ? dwellStatus.progressPct : 0}%` }}
                   />
                 </div>
-                <div className="flex items-center justify-between text-[10px] text-slate-400">
-                  <span>Enter radius ≠ Exit radius hysteresis</span>
-                  <span>{isNativeApp ? 'Native GeofencingClient' : 'Foreground GPS Polling'}</span>
-                </div>
+                <p className="text-[11px] text-slate-500">
+                  Automatic check-in at your worksite
+                </p>
               </div>
             ) : (
-              <div className="pt-1 text-[11px] text-slate-500 flex items-center justify-between">
-                <span>Monitoring registered worksite perimeters</span>
-                <span className="font-mono font-bold text-emerald-600">Ready</span>
+              <div className="pt-1 text-xs text-slate-500 flex items-center justify-between">
+                <span>Ready when you arrive at your worksite</span>
+                <span className="font-semibold text-emerald-600">Ready</span>
               </div>
             )}
           </div>
 
           {/* TODAY'S SHIFT SUMMARY LOG */}
           <div className="bg-white rounded-3xl p-4 border border-slate-200 text-xs shadow-xs">
-            <div className="flex items-center justify-between text-slate-500 mb-2 font-semibold">
-              <span>Today's Shift Activity</span>
-              <span className="font-mono text-slate-400">{new Date().toDateString()}</span>
+            <div className="flex items-center justify-between text-slate-500 mb-3 font-semibold">
+              <span className="text-sm text-slate-900">Today&apos;s Check-In</span>
+              <span className="text-slate-500 font-normal">
+                {new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}
+              </span>
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              <div className="p-2.5 rounded-2xl bg-slate-50 border border-slate-100">
-                <span className="text-[10px] text-slate-400 block uppercase font-bold">Punch In</span>
-                <span className="font-bold text-slate-900 font-mono text-sm">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-100 flex items-center justify-between sm:block">
+                <span className="text-xs text-slate-500 font-medium">Check In</span>
+                <span className="font-bold text-slate-900 tabular-nums text-sm sm:block sm:mt-0.5">
                   {getPunchInTime() 
                     ? new Date(getPunchInTime()!).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })
                     : 'Not yet'}
                 </span>
               </div>
-              <div className="p-2.5 rounded-2xl bg-slate-50 border border-slate-100">
-                <span className="text-[10px] text-slate-400 block uppercase font-bold">Punch Out</span>
-                <span className="font-bold text-slate-900 font-mono text-sm">
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-100 flex items-center justify-between sm:block">
+                <span className="text-xs text-slate-500 font-medium">Check Out</span>
+                <span className="font-bold text-slate-900 tabular-nums text-sm sm:block sm:mt-0.5">
                   {getPunchOutTime() 
                     ? new Date(getPunchOutTime()!).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })
-                    : 'Pending'}
+                    : 'Not yet'}
                 </span>
               </div>
             </div>
           </div>
 
-          {/* TESTING & QA DIAGNOSTIC TOOLS ACCORDION */}
+          {/* TESTING & QA DIAGNOSTIC TOOLS ACCORDION (hidden inside worker portal) */}
+          {!embedded && (
           <div className="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50/70">
             <button
               type="button"
@@ -2536,6 +2534,7 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
               </div>
             )}
           </div>
+          )}
 
         </div>
       ) : (
