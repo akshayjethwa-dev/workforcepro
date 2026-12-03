@@ -34,7 +34,7 @@ import { consentService } from '../services/consentService';
 import { CONSENT_TRANSLATIONS, CURRENT_CONSENT_POLICY_VERSION } from '../utils/consentTranslations';
 import { LocationPrivacyModal } from './LocationPrivacyModal';
 import { geoUtils, GeofenceEvaluation } from '../utils/geo';
-import { syncService } from '../services/syncService';
+import { syncService, filterQueueItemsForRole } from '../services/syncService';
 import { autoPunchService } from '../services/autoPunchService';
 import { breadcrumbService } from '../services/breadcrumbService';
 import { safetyCheckInService } from '../services/safetyCheckInService';
@@ -254,18 +254,25 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
     };
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
 
-    // Refresh pending sync queue count
-    syncService.getQueueItems().then(items => {
-      const pending = items.filter(i => i.syncStatus === 'PENDING_LOCAL').length;
+    // Refresh pending sync queue count (strictly scoped to this worker's punches/expenses — never admin MAGIC_LINK writes)
+    const unsubscribeQueue = syncService.subscribe((items) => {
+      const workerItems = filterQueueItemsForRole(items, {
+        isAuthenticated: false,
+        role: 'WORKER',
+        tenantId: tokenRecord.tenantId,
+        workerId: initialWorker.id,
+      });
+      const pending = workerItems.filter((i) => i.syncStatus === 'PENDING_LOCAL').length;
       setPendingSyncCount(pending);
     });
 
     return () => {
+      unsubscribeQueue();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     };
-  }, []);
+  }, [initialWorker.id, tokenRecord.tenantId]);
 
   // 5-Minute Undo Countdown Timer (Key AC 5)
   useEffect(() => {

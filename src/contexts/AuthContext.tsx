@@ -12,6 +12,7 @@ import {
   DEFAULT_PLAN_CONFIG,
 } from '../types/index';
 import { dbService } from '../services/db';
+import { syncService } from '../services/syncService';
 import { tenantSecurityService } from '../services/tenantSecurityService';
 import {
   BranchScope,
@@ -653,6 +654,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setLastRoleSyncAt(new Date().toISOString());
       setRoleChangeEvent(null);
       setLoading(false);
+      void syncService.purgeStaleQueueItems();
     },
     []
   );
@@ -715,6 +717,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (firebaseUser) {
           setUser(firebaseUser);
           localStorage.removeItem('workforce_demo_session');
+          void syncService.purgeStaleQueueItems();
 
           // Fetch role from Auth token claims + Firestore user profile
           const [tokenResult, docSnap] = await Promise.all([

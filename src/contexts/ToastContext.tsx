@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import { CheckCircle2, AlertCircle, Info, X, AlertTriangle } from 'lucide-react';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
@@ -55,6 +55,25 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     },
     [removeToast]
   );
+
+  // Global bridge for background services (e.g. syncService permanent failure & 24h stale cleanup notices)
+  useEffect(() => {
+    const handleSyncQueueToast = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail as
+        | { message?: string; type?: ToastType; title?: string; duration?: number }
+        | undefined;
+      if (!detail?.message) return;
+      showToast(
+        detail.message,
+        detail.type || 'warning',
+        detail.title,
+        typeof detail.duration === 'number' ? detail.duration : 5500
+      );
+    };
+
+    window.addEventListener('syncQueueToast', handleSyncQueueToast);
+    return () => window.removeEventListener('syncQueueToast', handleSyncQueueToast);
+  }, [showToast]);
 
   const toast = {
     success: (message: string, title?: string) => showToast(message, 'success', title),

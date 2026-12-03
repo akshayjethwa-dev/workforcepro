@@ -1,3 +1,4 @@
+/// <reference path="./src/types/express.d.ts" />
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -417,10 +418,30 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
 
-  // Health check
-  app.get('/api/health', (_req: Request, res: Response) => {
+  const apiRouter = express.Router();
+
+  /**
+   * Prefix-normalization middleware:
+   * Collapses any redundant leading `/api` segment (e.g. `/api/api/magic-links/sign`)
+   * so Express matches `/magic-links/sign` reliably regardless of proxy/rewrite prefixing.
+   */
+  apiRouter.use((req: Request, _res: Response, next: NextFunction) => {
+    while (req.url === '/api' || req.url.startsWith('/api/') || req.url.startsWith('/api?')) {
+      req.url = req.url.slice(4) || '/';
+    }
+    next();
+  });
+
+  // Health & route diagnostics endpoint
+  apiRouter.get('/health', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, service: 'workforce-magic-link-server' });
+    res.json({
+      ok: true,
+      service: 'workforce-magic-link-server',
+      runtime: IS_PROD ? 'express-production' : 'express-dev',
+      prefixNormalized: true,
+      routes: ['/api/health', '/api/magic-links/sign', '/api/magic-links/verify'],
+    });
   });
 
   /**
@@ -428,7 +449,7 @@ async function startServer() {
    * Server-side HS256 JWT minting for worker magic links.
    * Clients must never generate or sign tokens locally.
    */
-  app.post('/api/magic-links/sign', async (req: Request, res: Response) => {
+  apiRouter.post('/magic-links/sign', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
 
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
@@ -520,7 +541,7 @@ async function startServer() {
    * Session-independent server-side JWT signature verification.
    * Rejects forged or tampered tokens before Firestore lookup / portal rendering.
    */
-  app.post('/api/magic-links/verify', (req: Request, res: Response) => {
+  apiRouter.post('/magic-links/verify', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
 
     const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
@@ -559,6 +580,39 @@ async function startServer() {
     });
   });
 
+  // Explicit JSON 404 for unmatched /api/* routes (prevents SPA HTML catch-all from masking API 404s)
+  apiRouter.use((req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({
+      ok: false,
+      errorCode: 'NOT_FOUND',
+      message: `API route not found: ${req.method} /api${req.path}`,
+    });
+  });
+
+  app.use('/api', apiRouter);
+
+  // Handle malformed JSON payloads cleanly with HTTP 400 JSON instead of HTML stack traces
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    const status =
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    if (req.path.startsWith('/api')) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(status === 400 ? 400 : 500).json({
+        ok: false,
+        errorCode: status === 400 ? 'INVALID_JSON' : 'INTERNAL_ERROR',
+        message: status === 400 ? 'Malformed JSON request payload.' : 'Internal server error.',
+      });
+      return;
+    }
+    next(err);
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -571,7 +625,7 @@ async function startServer() {
     const indexHtmlPath = path.join(distDir, 'index.html');
     app.use(express.static(distDir, { index: false }));
     app.use((req: Request, res: Response, next: NextFunction) => {
-      if (req.path.startsWith('/api/')) {
+      if (req.path.startsWith('/api')) {
         res.status(404).json({ ok: false, errorCode: 'NOT_FOUND', message: 'API route not found.' });
         return;
       }

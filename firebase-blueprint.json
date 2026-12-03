@@ -240,6 +240,25 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["tokenHash", "tenantId", "workerId", "scopes", "expiresAt", "revoked", "accessLog"]
+    },
+    "SyncFailure": {
+      "title": "SyncFailure",
+      "description": "Dead-letter audit record for permanently failed or >24h expired offline sync queue items",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "itemId": { "type": "string", "maxLength": 128 },
+        "path": { "type": "string", "maxLength": 256 },
+        "errorCode": { "type": "string", "maxLength": 64 },
+        "errorMessage": { "type": "string", "maxLength": 512 },
+        "entityType": { "type": "string", "enum": ["ATTENDANCE", "ADVANCE", "TASK", "EXPENSE", "MAGIC_LINK"] },
+        "workerName": { "type": "string", "maxLength": 128 },
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "enum": ["PERMANENT_FAILURE", "STALE_EXPIRED"] },
+        "createdAt": { "type": "string" },
+        "originalCreatedAt": { "type": "string" }
+      },
+      "required": ["itemId", "path", "errorCode", "tenantId", "createdAt"]
     }
   },
   "firestore": {
@@ -294,6 +313,10 @@
     "/magicLinks/{tokenHash}": {
       "schema": "MagicLink",
       "description": "Cross-device worker magic link tokens keyed by SHA-256 tokenHash (raw bearer token is never persisted)"
+    },
+    "/syncFailures/{failureId}": {
+      "schema": "SyncFailure",
+      "description": "Dead-letter audit log of permanently failed or >24h expired offline sync queue items"
     }
   }
 }

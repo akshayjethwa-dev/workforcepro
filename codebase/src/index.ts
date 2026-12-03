@@ -34,6 +34,9 @@ export {
   verifyMagicLinkScopeAccess,
 } from "./magicLinkAccess";
 
+// Unified Express HTTP API (Firebase Hosting /api/** rewrite target: functionId "app", region "asia-south1")
+export { app } from "./apiApp";
+
 // For cost control, set the maximum number of containers that can be
 // running at the same time.
 setGlobalOptions({

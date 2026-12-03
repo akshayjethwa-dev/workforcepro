@@ -35,11 +35,19 @@ const ALLOWED_ORIGINS = new Set<string>([
   "https://workforcepro-saas.firebaseapp.com",
   "http://localhost:3000",
   "http://127.0.0.1:3000",
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+  "http://localhost:4173",
+  "http://127.0.0.1:4173",
 ]);
 
-function isAllowedOrigin(origin?: string): boolean {
+export function isAllowedOrigin(origin?: string): boolean {
   if (!origin) return false;
   if (ALLOWED_ORIGINS.has(origin)) return true;
+  // Allow Firebase Hosting preview channels for this project
+  if (/^https:\/\/workforcepro-saas(--[a-z0-9-]+)?\.(web\.app|firebaseapp\.com)$/i.test(origin)) {
+    return true;
+  }
   // Allow AI Studio preview origins for dev/testing
   return /^https:\/\/[a-z0-9-]+\.(asia-east1|asia-southeast1)\.run\.app$/i.test(origin);
 }
@@ -144,7 +152,7 @@ function resolveTokenHash(rawTokenOrHash: string): string {
   return trimmed;
 }
 
-interface SignedJwtPayload {
+export interface SignedJwtPayload {
   jti: string;
   sub: string;
   tid: string;
@@ -156,7 +164,7 @@ interface SignedJwtPayload {
   v: number;
 }
 
-function signServerMagicLinkJwt(params: {
+export function signServerMagicLinkJwt(params: {
   tenantId: string;
   workerId: string;
   scopes: CanonicalScope[];
@@ -203,7 +211,7 @@ function signServerMagicLinkJwt(params: {
   };
 }
 
-function verifyServerMagicLinkJwt(rawToken: string): {
+export function verifyServerMagicLinkJwt(rawToken: string): {
   validSignature: boolean;
   tokenHash: string;
   claims?: SignedJwtPayload;
@@ -312,7 +320,7 @@ async function logScopeDenial(params: {
   }
 }
 
-interface ScopedVerificationOutcome {
+export interface ScopedVerificationOutcome {
   httpStatus: number;
   ok: boolean;
   errorCode?: string;
@@ -323,7 +331,7 @@ interface ScopedVerificationOutcome {
   data?: Record<string, unknown>;
 }
 
-async function evaluateScopedMagicLinkAccess(
+export async function evaluateScopedMagicLinkAccess(
   rawToken: string,
   requestedRoute?: string | null,
 ): Promise<ScopedVerificationOutcome> {

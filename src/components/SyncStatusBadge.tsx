@@ -75,6 +75,12 @@ export const SyncStatusBadge: React.FC<Props> = ({
       icon: AlertTriangle,
       animate: false,
     },
+    PERMANENT_FAILURE: {
+      label: 'Blocked (Permanent)',
+      bg: 'bg-rose-600/15 text-rose-900 border-rose-500',
+      icon: AlertCircle,
+      animate: false,
+    },
   }[status] || {
     label: 'Confirmed on server',
     bg: 'bg-emerald-500/10 text-emerald-800 border-emerald-400',

@@ -1,4 +1,10 @@
-export type SyncStatus = 'PENDING_LOCAL' | 'SYNCING' | 'SYNCED' | 'CONFLICT' | 'FAILED';
+export type SyncStatus =
+  | 'PENDING_LOCAL'
+  | 'SYNCING'
+  | 'SYNCED'
+  | 'CONFLICT'
+  | 'FAILED'
+  | 'PERMANENT_FAILURE';
 
 export interface OfflineQueueItem {
   id?: number;
@@ -12,12 +18,30 @@ export interface OfflineQueueItem {
   createdAt: string;
   offlineTimestamp: string;
   attempts: number;
+  idempotencyKey?: string;
+  firestorePath?: string;
+  nextRetryAt?: string;
+  errorCode?: string;
   lastError?: string;
   conflictDetails?: {
     serverTimestamp?: string;
     serverType?: string;
     message?: string;
   };
+}
+
+export interface SyncFailureRecord {
+  id: string;
+  itemId: string;
+  path: string;
+  errorCode: string;
+  errorMessage?: string;
+  entityType: OfflineQueueItem['entityType'];
+  workerName?: string;
+  tenantId: string;
+  reason: 'PERMANENT_FAILURE' | 'STALE_EXPIRED';
+  createdAt: string;
+  originalCreatedAt?: string;
 }
 
 export interface StorageHealth {

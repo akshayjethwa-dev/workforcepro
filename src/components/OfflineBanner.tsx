@@ -9,17 +9,25 @@ import {
   Clock,
   HardDrive,
   Loader2,
+  ShieldCheck,
   X,
 } from 'lucide-react';
-import { syncService, SYNC_STALE_THRESHOLD_MS } from '../services/syncService';
+import {
+  syncService,
+  SYNC_STALE_THRESHOLD_MS,
+  canViewSyncBanner,
+  filterQueueItemsForRole,
+} from '../services/syncService';
 import { OfflineQueueItem } from '../types/index';
 import { OfflineQueueModal } from './OfflineQueueModal';
 import { triggerFrontlineHaptic } from '../utils/frontlineTouch';
 import { useToast } from '../contexts/ToastContext';
+import { useAuth } from '../contexts/AuthContext';
 
 export const OfflineBanner: React.FC = () => {
   const location = useLocation();
   const { toast } = useToast();
+  const { user, profile, activeRole, loading } = useAuth();
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [queueItems, setQueueItems] = useState<OfflineQueueItem[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -28,12 +36,35 @@ export const OfflineBanner: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const tooltipTimerRef = useRef<number | null>(null);
 
-  // WorkerMagicLinkPortalView renders its own dedicated Sync Now (N), tooltip, and error banner
   const isWorkerPortalRoute =
     /^\/w(\/|$)/i.test(location.pathname) ||
     new URLSearchParams(location.search).has('w') ||
     new URLSearchParams(location.search).has('token');
 
+  // Story E503-S1: Visible ONLY when authenticated with TENANT_ADMIN, MANAGER, or FINANCE role.
+  // Hidden completely for unauthenticated users (e.g. worker magic links) and WORKER role.
+  // Edge case: If an authenticated manager opens a magic link in the same session to test,
+  // canShowBanner remains true; if viewing unauthenticated as a worker, it is hidden.
+  const canShowBanner = !loading && canViewSyncBanner({ user, profile, activeRole });
+  const tenantId = profile?.tenantId;
+
+  // Keep syncService aware of current auth/role context so admin-only MAGIC_LINK writes
+  // never execute or emit admin error toasts during unauthenticated/worker sessions.
+  useEffect(() => {
+    if (loading) return;
+    const isAuthenticated = Boolean(user && profile);
+    syncService.setActiveSessionContext({
+      isAuthenticated,
+      role: isAuthenticated ? activeRole : null,
+      tenantId: isAuthenticated ? profile?.tenantId : undefined,
+    });
+    if (canShowBanner && typeof navigator !== 'undefined' && navigator.onLine) {
+      void syncService.syncPendingData({ tenantId: profile?.tenantId });
+    }
+  }, [user, profile, activeRole, loading, canShowBanner]);
+
+  // Always initialize background auto-sync engine so worker punches/expenses still sync
+  // seamlessly even when the global admin sync banner is hidden.
   useEffect(() => {
     syncService.initAutoSync();
 
@@ -44,7 +75,9 @@ export const OfflineBanner: React.FC = () => {
     const handleOnline = () => {
       setIsOffline(false);
       setShowOfflineTooltip(false);
-      syncService.flushQueue();
+      if (syncService.canCurrentSessionSyncAdminEntities()) {
+        syncService.flushQueue({ tenantId: syncService.sessionContext.tenantId });
+      }
     };
     const handleOffline = () => setIsOffline(true);
 
@@ -70,14 +103,20 @@ export const OfflineBanner: React.FC = () => {
     };
   }, []);
 
-  if (isWorkerPortalRoute) {
+  if (!canShowBanner) {
     return null;
   }
 
-  const pendingItems = queueItems.filter(
+  const scopedQueueItems = filterQueueItemsForRole(queueItems, {
+    isAuthenticated: true,
+    role: activeRole,
+    tenantId,
+  });
+
+  const pendingItems = scopedQueueItems.filter(
     (i) => i.syncStatus === 'PENDING_LOCAL' || i.syncStatus === 'SYNCING' || i.syncStatus === 'FAILED'
   );
-  const failedItems = queueItems.filter(
+  const failedItems = scopedQueueItems.filter(
     (i) => i.syncStatus === 'FAILED' || i.syncStatus === 'CONFLICT'
   );
   const staleItems = pendingItems.filter((i) =>
@@ -113,7 +152,7 @@ export const OfflineBanner: React.FC = () => {
     setShowOfflineTooltip(false);
     setIsSyncing(true);
     try {
-      const res = await syncService.flushQueue();
+      const res = await syncService.flushQueue({ tenantId });
       if (res.offline) {
         triggerOfflineTooltip();
       } else if (res.success) {
@@ -121,6 +160,9 @@ export const OfflineBanner: React.FC = () => {
         if (!res.skippedEmpty) {
           toast.success('All data synced.');
         }
+      } else if (res.permanentFailureCount > 0 && res.failedCount === 0 && res.remainingPendingCount === 0) {
+        // Permanent failures were removed from the queue and surfaced via the dedicated error toast
+        setSyncFailed(false);
       } else {
         setSyncFailed(true);
       }
@@ -192,6 +234,17 @@ export const OfflineBanner: React.FC = () => {
                 </div>
               )}
 
+              {/* Context indicator when an authenticated manager previews a worker magic link */}
+              {isWorkerPortalRoute && (
+                <span
+                  title="Visible only because you are signed in as an admin/manager in this browser session. Workers do not see this banner."
+                  className="hidden sm:inline-flex items-center gap-1 font-semibold text-[11px] px-2 py-0.5 rounded-lg bg-slate-800 text-slate-300 border border-slate-600 shrink-0"
+                >
+                  <ShieldCheck size={11} className="text-emerald-400" />
+                  <span>Admin Session</span>
+                </span>
+              )}
+
               {/* Shift Threshold Alert (>4h unsynced) */}
               {staleItems.length > 0 && (
                 <span className="hidden sm:inline-flex items-center gap-1 font-semibold text-[11px] px-2 py-0.5 rounded-lg bg-rose-600 text-white shrink-0">
@@ -245,7 +298,7 @@ export const OfflineBanner: React.FC = () => {
                 </div>
               )}
 
-              {queueItems.length > 0 && (
+              {scopedQueueItems.length > 0 && (
                 <button
                   type="button"
                   onClick={() => {
@@ -255,7 +308,7 @@ export const OfflineBanner: React.FC = () => {
                   className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 hover:text-white font-semibold text-xs flex items-center gap-1.5 border border-slate-600 cursor-pointer"
                 >
                   <Database size={13} />
-                  <span>View ({queueItems.length})</span>
+                  <span>View ({scopedQueueItems.length})</span>
                 </button>
               )}
             </div>
@@ -263,8 +316,14 @@ export const OfflineBanner: React.FC = () => {
         )}
       </aside>
 
-      <OfflineQueueModal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} />
+      <OfflineQueueModal
+        isOpen={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        tenantId={tenantId}
+      />
     </>
   );
 };
+
+export const SyncBanner = OfflineBanner;
 

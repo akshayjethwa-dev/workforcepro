@@ -8,7 +8,7 @@
  * See a full list of supported triggers at https://firebase.google.com/docs/functions
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.validatePayrollFinalization = exports.auditTenantSalaryStructures = exports.validateOneNumberSalary = exports.verifyMagicLinkScopeAccess = exports.magicLinkScopedApi = exports.verifyMagicLinkToken = exports.issueMagicLinkToken = exports.verifyRazorpayPayment = exports.createRazorpayOrder = exports.cashfreeWebhook = exports.verifyCashfreePayment = exports.createCashfreeOrder = void 0;
+exports.validatePayrollFinalization = exports.auditTenantSalaryStructures = exports.validateOneNumberSalary = exports.app = exports.verifyMagicLinkScopeAccess = exports.magicLinkScopedApi = exports.verifyMagicLinkToken = exports.issueMagicLinkToken = exports.verifyRazorpayPayment = exports.createRazorpayOrder = exports.cashfreeWebhook = exports.verifyCashfreePayment = exports.createCashfreeOrder = void 0;
 const firebase_functions_1 = require("firebase-functions");
 const https_1 = require("firebase-functions/v2/https");
 const wageValidation_1 = require("./wageValidation");
@@ -29,6 +29,9 @@ Object.defineProperty(exports, "issueMagicLinkToken", { enumerable: true, get: f
 Object.defineProperty(exports, "verifyMagicLinkToken", { enumerable: true, get: function () { return magicLinkAccess_1.verifyMagicLinkToken; } });
 Object.defineProperty(exports, "magicLinkScopedApi", { enumerable: true, get: function () { return magicLinkAccess_1.magicLinkScopedApi; } });
 Object.defineProperty(exports, "verifyMagicLinkScopeAccess", { enumerable: true, get: function () { return magicLinkAccess_1.verifyMagicLinkScopeAccess; } });
+// Unified Express HTTP API (Firebase Hosting /api/** rewrite target: functionId "app", region "asia-south1")
+var apiApp_1 = require("./apiApp");
+Object.defineProperty(exports, "app", { enumerable: true, get: function () { return apiApp_1.app; } });
 // For cost control, set the maximum number of containers that can be
 // running at the same time.
 (0, firebase_functions_1.setGlobalOptions)({

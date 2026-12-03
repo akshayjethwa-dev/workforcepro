@@ -10,11 +10,17 @@ import {
   Loader2,
   X,
 } from 'lucide-react';
-import { syncService, SYNC_STALE_THRESHOLD_MS } from '../services/syncService';
+import {
+  syncService,
+  SYNC_STALE_THRESHOLD_MS,
+  canViewSyncBanner,
+  filterQueueItemsForRole,
+} from '../services/syncService';
 import { OfflineQueueItem } from '../types/index';
 import { OfflineQueueModal } from './OfflineQueueModal';
 import { triggerFrontlineHaptic } from '../utils/frontlineTouch';
 import { useToast } from '../contexts/ToastContext';
+import { useAuth } from '../contexts/AuthContext';
 
 interface Props {
   tenantId?: string;
@@ -23,6 +29,7 @@ interface Props {
 
 export const OfflineSyncBanner: React.FC<Props> = ({ tenantId, className = '' }) => {
   const { toast } = useToast();
+  const { user, profile, activeRole, loading } = useAuth();
   const [queueItems, setQueueItems] = useState<OfflineQueueItem[]>([]);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -31,11 +38,16 @@ export const OfflineSyncBanner: React.FC<Props> = ({ tenantId, className = '' })
   const [isQueueModalOpen, setIsQueueModalOpen] = useState(false);
   const tooltipTimerRef = useRef<number | null>(null);
 
+  const canShowBanner = !loading && canViewSyncBanner({ user, profile, activeRole });
+  const effectiveTenantId = tenantId || profile?.tenantId;
+
   useEffect(() => {
+    if (!canShowBanner) return;
+
     const handleOnline = () => {
       setIsOnline(true);
       setShowOfflineTooltip(false);
-      syncService.flushQueue();
+      syncService.flushQueue({ tenantId: effectiveTenantId });
     };
     const handleOffline = () => setIsOnline(false);
 
@@ -63,12 +75,23 @@ export const OfflineSyncBanner: React.FC<Props> = ({ tenantId, className = '' })
       }
       unsubscribe();
     };
-  }, []);
+  }, [canShowBanner, effectiveTenantId]);
 
-  const pendingItems = queueItems.filter(
+  // Story E503-S1: Hide inline sync banner for unauthenticated users and non-admin roles (e.g. WORKER)
+  if (!canShowBanner) {
+    return null;
+  }
+
+  const scopedQueueItems = filterQueueItemsForRole(queueItems, {
+    isAuthenticated: true,
+    role: activeRole,
+    tenantId: effectiveTenantId,
+  });
+
+  const pendingItems = scopedQueueItems.filter(
     (i) => i.syncStatus === 'PENDING_LOCAL' || i.syncStatus === 'SYNCING' || i.syncStatus === 'FAILED'
   );
-  const failedItems = queueItems.filter((i) => i.syncStatus === 'FAILED' || i.syncStatus === 'CONFLICT');
+  const failedItems = scopedQueueItems.filter((i) => i.syncStatus === 'FAILED' || i.syncStatus === 'CONFLICT');
   const staleItems = pendingItems.filter((i) => syncService.isItemStale(i, SYNC_STALE_THRESHOLD_MS));
 
   // Only render banner if device is offline OR if there are pending/failed items or a sync error
@@ -99,7 +122,7 @@ export const OfflineSyncBanner: React.FC<Props> = ({ tenantId, className = '' })
     setShowOfflineTooltip(false);
     setIsSyncing(true);
     try {
-      const res = await syncService.flushQueue();
+      const res = await syncService.flushQueue({ tenantId: effectiveTenantId });
       if (res.offline) {
         triggerOfflineTooltip();
       } else if (res.success) {
@@ -107,6 +130,9 @@ export const OfflineSyncBanner: React.FC<Props> = ({ tenantId, className = '' })
         if (!res.skippedEmpty) {
           toast.success('All data synced.');
         }
+      } else if (res.permanentFailureCount > 0 && res.failedCount === 0 && res.remainingPendingCount === 0) {
+        // Permanent failures were removed from the queue and surfaced via the dedicated error toast
+        setSyncFailed(false);
       } else {
         setSyncFailed(true);
       }
@@ -255,7 +281,7 @@ export const OfflineSyncBanner: React.FC<Props> = ({ tenantId, className = '' })
               </div>
             )}
 
-            {queueItems.length > 0 && (
+            {scopedQueueItems.length > 0 && (
               <button
                 onClick={() => {
                   triggerFrontlineHaptic('light');
@@ -276,7 +302,7 @@ export const OfflineSyncBanner: React.FC<Props> = ({ tenantId, className = '' })
       <OfflineQueueModal
         isOpen={isQueueModalOpen}
         onClose={() => setIsQueueModalOpen(false)}
-        tenantId={tenantId}
+        tenantId={effectiveTenantId}
       />
     </div>
   );

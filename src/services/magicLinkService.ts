@@ -36,7 +36,11 @@ import { dbService } from './db';
 import { entitlementService } from './entitlementService';
 import { inboxService } from './inboxService';
 import { geoUtils } from '../utils/geo';
-import { syncService } from './syncService';
+import {
+  syncService,
+  extractSyncErrorCode,
+  isPermanentSyncError,
+} from './syncService';
 import { deviceAttestationService } from './deviceAttestationService';
 
 export const MAGIC_LINKS_COLLECTION = 'magicLinks';
@@ -484,13 +488,376 @@ const isRawBearerToken = (value?: string | null): boolean => {
   return trimmed.startsWith('wft_') || isJwtBearerToken(trimmed);
 };
 
-const getMagicLinkApiBaseUrl = (): string => {
+export const DEFAULT_CLOUD_FUNCTION_REGION = 'asia-south1';
+export const DEFAULT_CLOUD_FUNCTION_ID = 'app';
+export const DEFAULT_CLOUD_FUNCTION_API_URL =
+  `https://${DEFAULT_CLOUD_FUNCTION_REGION}-workforcepro-saas.cloudfunctions.net/${DEFAULT_CLOUD_FUNCTION_ID}`;
+const MAGIC_LINK_API_BASE_KEY = 'workforce_magic_link_api_base_url';
+
+export function normalizeMagicLinkApiBaseUrl(rawUrl?: string | null): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  const withProtocol = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(trimmed)
+    ? `http://${trimmed}`
+    : `https://${trimmed}`;
+
+  try {
+    const parsed = new URL(withProtocol);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    // Strip trailing slashes and any accidental trailing `/api` suffix so
+    // `${base}/api/magic-links/sign` never duplicates `/api/api/...`.
+    const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\/api$/i, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return '';
+  }
+}
+
+export const getMagicLinkApiBaseUrl = (): string => {
+  if (typeof window !== 'undefined') {
+    try {
+      const override = localStorage.getItem(MAGIC_LINK_API_BASE_KEY);
+      if (override && override.trim()) {
+        return normalizeMagicLinkApiBaseUrl(override);
+      }
+    } catch {
+      // Ignore storage read failures in restricted contexts
+    }
+  }
   const envUrl = (import.meta as any)?.env?.VITE_MAGIC_LINK_API_BASE;
   if (typeof envUrl === 'string' && envUrl.trim()) {
-    return envUrl.trim().replace(/\/+$/, '');
+    return normalizeMagicLinkApiBaseUrl(envUrl);
   }
   return '';
 };
+
+export const setMagicLinkApiBaseUrl = (rawUrl: string): string => {
+  const normalized = normalizeMagicLinkApiBaseUrl(rawUrl);
+  if (typeof window !== 'undefined') {
+    try {
+      if (normalized) {
+        localStorage.setItem(MAGIC_LINK_API_BASE_KEY, normalized);
+      } else {
+        localStorage.removeItem(MAGIC_LINK_API_BASE_KEY);
+      }
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+  return normalized;
+};
+
+export interface ApiRouteProbeCheck {
+  id: 'health' | 'sign_route' | 'prefix_normalization';
+  label: string;
+  method: 'GET' | 'POST';
+  url: string;
+  passed: boolean;
+  httpStatus?: number;
+  latencyMs?: number;
+  detail: string;
+}
+
+export interface ApiRoutingDiagnosticReport {
+  targetBase: string;
+  mode: 'SAME_ORIGIN' | 'CUSTOM_OR_DIRECT_FUNCTION';
+  overallStatus: 'HEALTHY' | 'DEGRADED' | 'FAILED';
+  runtime?: string;
+  service?: string;
+  region?: string;
+  functionId?: string;
+  summary: string;
+  recommendation?: string;
+  checks: ApiRouteProbeCheck[];
+  checkedAt: string;
+}
+
+/**
+ * Probes the configured Express API / Firebase Hosting `/api/**` rewrite to verify:
+ *  1. `GET /api/health` returns JSON health metadata
+ *  2. `POST /api/magic-links/sign` reaches Express (returns JSON validation error 400 rather than HTTP 404 or SPA HTML)
+ *  3. `GET /api/api/health` verifies Express `/api` prefix-stripping middleware prevents double-prefix 404s
+ */
+export async function runApiRoutingDiagnostics(
+  overrideApiBase?: string
+): Promise<ApiRoutingDiagnosticReport> {
+  const normalizedBase =
+    overrideApiBase !== undefined
+      ? normalizeMagicLinkApiBaseUrl(overrideApiBase)
+      : getMagicLinkApiBaseUrl();
+  const mode: 'SAME_ORIGIN' | 'CUSTOM_OR_DIRECT_FUNCTION' = normalizedBase
+    ? 'CUSTOM_OR_DIRECT_FUNCTION'
+    : 'SAME_ORIGIN';
+  const displayBase =
+    normalizedBase || (typeof window !== 'undefined' ? window.location.origin : '');
+  const checkedAt = new Date().toISOString();
+
+  const checks: ApiRouteProbeCheck[] = [];
+  let runtime: string | undefined;
+  let service: string | undefined;
+  let region: string | undefined;
+  let functionId: string | undefined;
+
+  // 1. GET /api/health
+  const healthUrl = `${normalizedBase}/api/health`;
+  {
+    const start = performance.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SERVER_API_TIMEOUT_MS);
+    try {
+      const resp = await fetch(healthUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      const latencyMs = Math.round(performance.now() - start);
+      const contentType = resp.headers.get('content-type') || '';
+      if (resp.ok && contentType.includes('application/json')) {
+        const json = (await resp.json().catch(() => ({}))) as Record<string, any>;
+        runtime = typeof json.runtime === 'string' ? json.runtime : undefined;
+        service = typeof json.service === 'string' ? json.service : undefined;
+        region = typeof json.region === 'string' ? json.region : undefined;
+        functionId = typeof json.functionId === 'string' ? json.functionId : undefined;
+        checks.push({
+          id: 'health',
+          label: 'API Health Endpoint',
+          method: 'GET',
+          url: healthUrl,
+          passed: Boolean(json.ok),
+          httpStatus: resp.status,
+          latencyMs,
+          detail: json.ok
+            ? `Express API reachable (${runtime || 'express'} · ${service || 'ok'}).`
+            : 'Endpoint responded with JSON but ok=false.',
+        });
+      } else {
+        const isHtml = contentType.includes('text/html');
+        checks.push({
+          id: 'health',
+          label: 'API Health Endpoint',
+          method: 'GET',
+          url: healthUrl,
+          passed: false,
+          httpStatus: resp.status,
+          latencyMs,
+          detail: isHtml
+            ? `Received HTML instead of JSON (HTTP ${resp.status}). SPA catch-all "**" is intercepting /api/**.`
+            : `Unexpected HTTP ${resp.status} (${contentType || 'unknown content-type'}).`,
+        });
+      }
+    } catch (err: any) {
+      clearTimeout(timer);
+      checks.push({
+        id: 'health',
+        label: 'API Health Endpoint',
+        method: 'GET',
+        url: healthUrl,
+        passed: false,
+        detail:
+          err?.name === 'AbortError'
+            ? 'Timed out waiting for /api/health.'
+            : 'Network or CORS error reaching /api/health. Verify the Cloud Function is deployed and origin is allowlisted.',
+      });
+    }
+  }
+
+  // 2. POST /api/magic-links/sign (validation probe with empty body -> expects Express HTTP 400 JSON INVALID_TENANT, NOT 404 or HTML)
+  const signUrl = `${normalizedBase}/api/magic-links/sign`;
+  {
+    const start = performance.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SERVER_API_TIMEOUT_MS);
+    try {
+      const resp = await fetch(signUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'WorkForce-Client',
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+        body: JSON.stringify({}),
+      });
+      clearTimeout(timer);
+      const latencyMs = Math.round(performance.now() - start);
+      const contentType = resp.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+      const json = isJson ? ((await resp.json().catch(() => ({}))) as Record<string, any>) : {};
+
+      if (isJson && (resp.status === 400 || resp.status === 401) && json.errorCode !== 'NOT_FOUND') {
+        checks.push({
+          id: 'sign_route',
+          label: 'Magic Link Sign Route',
+          method: 'POST',
+          url: signUrl,
+          passed: true,
+          httpStatus: resp.status,
+          latencyMs,
+          detail: `Express matched POST /api/magic-links/sign (validated empty probe with ${json.errorCode || `HTTP ${resp.status}`}).`,
+        });
+      } else if (resp.status === 404) {
+        checks.push({
+          id: 'sign_route',
+          label: 'Magic Link Sign Route',
+          method: 'POST',
+          url: signUrl,
+          passed: false,
+          httpStatus: 404,
+          latencyMs,
+          detail: isJson
+            ? `Express returned 404 (${json.message || 'NOT_FOUND'}). Check Express route prefix handling.`
+            : 'HTTP 404 returned before reaching Express. Verify firebase.json /api/** rewrite rule and region.',
+        });
+      } else {
+        checks.push({
+          id: 'sign_route',
+          label: 'Magic Link Sign Route',
+          method: 'POST',
+          url: signUrl,
+          passed: false,
+          httpStatus: resp.status,
+          latencyMs,
+          detail: contentType.includes('text/html')
+            ? `SPA catch-all served HTML for POST /api/magic-links/sign (HTTP ${resp.status}). Place /api/** rewrite before "**" in firebase.json.`
+            : `Unexpected HTTP ${resp.status} response from /api/magic-links/sign.`,
+        });
+      }
+    } catch (err: any) {
+      clearTimeout(timer);
+      checks.push({
+        id: 'sign_route',
+        label: 'Magic Link Sign Route',
+        method: 'POST',
+        url: signUrl,
+        passed: false,
+        detail:
+          err?.name === 'AbortError'
+            ? 'Timed out reaching POST /api/magic-links/sign.'
+            : 'Could not reach POST /api/magic-links/sign (network/CORS failure).',
+      });
+    }
+  }
+
+  // 3. GET /api/api/health (verifies Express prefix-stripping middleware handles double /api prefix)
+  const doublePrefixUrl = `${normalizedBase}/api/api/health`;
+  {
+    const start = performance.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SERVER_API_TIMEOUT_MS);
+    try {
+      const resp = await fetch(doublePrefixUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      const latencyMs = Math.round(performance.now() - start);
+      const contentType = resp.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+      const json = isJson ? ((await resp.json().catch(() => ({}))) as Record<string, any>) : {};
+
+      if (resp.ok && isJson && json.ok) {
+        checks.push({
+          id: 'prefix_normalization',
+          label: 'Express /api Prefix Middleware',
+          method: 'GET',
+          url: doublePrefixUrl,
+          passed: true,
+          httpStatus: resp.status,
+          latencyMs,
+          detail: 'Double-prefix /api/api/health normalized cleanly to /health (HTTP 200).',
+        });
+      } else {
+        checks.push({
+          id: 'prefix_normalization',
+          label: 'Express /api Prefix Middleware',
+          method: 'GET',
+          url: doublePrefixUrl,
+          passed: false,
+          httpStatus: resp.status,
+          latencyMs,
+          detail: `Prefix normalization check returned HTTP ${resp.status}. Ensure prefix-stripping middleware runs before route handlers.`,
+        });
+      }
+    } catch (err: any) {
+      clearTimeout(timer);
+      checks.push({
+        id: 'prefix_normalization',
+        label: 'Express /api Prefix Middleware',
+        method: 'GET',
+        url: doublePrefixUrl,
+        passed: false,
+        detail:
+          err?.name === 'AbortError'
+            ? 'Timed out testing /api/api/health.'
+            : 'Network or CORS error testing /api/api/health.',
+      });
+    }
+  }
+
+  const passedCount = checks.filter((c) => c.passed).length;
+  const signPassed = checks.find((c) => c.id === 'sign_route')?.passed ?? false;
+
+  if (passedCount === checks.length) {
+    return {
+      targetBase: displayBase,
+      mode,
+      overallStatus: 'HEALTHY',
+      runtime,
+      service,
+      region,
+      functionId,
+      summary:
+        mode === 'SAME_ORIGIN'
+          ? 'All Express API routes & /api prefix normalization checks passed.'
+          : 'Direct Cloud Function URL reached Express and passed all route checks.',
+      checks,
+      checkedAt,
+    };
+  }
+
+  if (signPassed) {
+    return {
+      targetBase: displayBase,
+      mode,
+      overallStatus: 'DEGRADED',
+      runtime,
+      service,
+      region,
+      functionId,
+      summary: 'Magic link signing route is reachable, but one auxiliary diagnostic failed.',
+      recommendation:
+        'Review the failed check above and redeploy with "firebase deploy --only hosting:app,functions".',
+      checks,
+      checkedAt,
+    };
+  }
+
+  return {
+    targetBase: displayBase,
+    mode,
+    overallStatus: 'FAILED',
+    runtime,
+    service,
+    region,
+    functionId,
+    summary:
+      mode === 'SAME_ORIGIN'
+        ? 'POST /api/magic-links/sign did not reach the Express handler.'
+        : 'Direct Cloud Function URL did not match POST /api/magic-links/sign.',
+    recommendation:
+      mode === 'SAME_ORIGIN'
+        ? 'Ensure firebase.json places { "source": "/api/**", "function": { "functionId": "app", "region": "asia-south1" } } before "**", then run "firebase deploy --only hosting:app,functions". Use the Direct Cloud Function test to isolate Hosting vs Express.'
+        : 'Confirm Cloud Function "app" is deployed in asia-south1 (firebase deploy --only functions:app) and that its Express middleware strips the /api prefix.',
+    checks,
+    checkedAt,
+  };
+}
 
 interface ServerSignResponse {
   ok: boolean;
@@ -520,6 +887,21 @@ interface ServerVerifyOutcome {
     jti?: string;
   };
 }
+
+const buildMagicLinkApiCandidates = (endpointPath: string): string[] => {
+  const configuredBase = getMagicLinkApiBaseUrl();
+  const primary = `${configuredBase}${endpointPath}`;
+  const candidates = [primary];
+
+  // If using default same-origin routing (no custom override set), fall back automatically to
+  // the deployed Express Cloud Function URL ("app" in asia-south1) whenever Hosting rewrites
+  // haven't been deployed yet or return HTTP 404 / SPA HTML.
+  const directFallback = `${DEFAULT_CLOUD_FUNCTION_API_URL}${endpointPath}`;
+  if (!configuredBase && !candidates.includes(directFallback)) {
+    candidates.push(directFallback);
+  }
+  return candidates;
+};
 
 /**
  * Requests a server-signed HS256 JWT magic link token from the backend.
@@ -552,38 +934,74 @@ const requestServerSignedMagicLinkToken = async (params: {
     console.warn('[MagicLinkService] Failed to attach Firebase ID token for signing request:', err);
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), SERVER_API_TIMEOUT_MS);
+  const requestBody = JSON.stringify({
+    tenantId: params.tenantId,
+    workerId: params.workerId,
+    scopes: params.scopes,
+    ttlHours: params.ttlHours,
+    issuedBy: params.issuedBy,
+  });
 
-  try {
-    const response = await fetch(`${getMagicLinkApiBaseUrl()}/api/magic-links/sign`, {
-      method: 'POST',
-      headers,
-      cache: 'no-store',
-      signal: controller.signal,
-      body: JSON.stringify({
-        tenantId: params.tenantId,
-        workerId: params.workerId,
-        scopes: params.scopes,
-        ttlHours: params.ttlHours,
-        issuedBy: params.issuedBy,
-      }),
-    });
-    clearTimeout(timer);
+  const candidates = buildMagicLinkApiCandidates('/api/magic-links/sign');
+  let lastError: Error | null = null;
 
-    const payload = (await response.json().catch(() => ({}))) as Partial<ServerSignResponse>;
-    if (!response.ok || !payload.ok || !payload.token || !payload.tokenHash) {
-      throw new Error(payload.message || `Server rejected magic link token signing (HTTP ${response.status}).`);
+  for (let i = 0; i < candidates.length; i++) {
+    const endpointUrl = candidates[i];
+    const hasMoreCandidates = i < candidates.length - 1;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SERVER_API_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(endpointUrl, {
+        method: 'POST',
+        headers,
+        cache: 'no-store',
+        signal: controller.signal,
+        body: requestBody,
+      });
+      clearTimeout(timer);
+
+      const contentType = response.headers.get('content-type') || '';
+      if (response.status === 404 || !contentType.includes('application/json')) {
+        lastError = new Error(
+          `Magic link signing API returned HTTP ${response.status} on /api/magic-links/sign. ` +
+            'Check Settings → Custom Domain & API Routing to verify the Firebase Hosting /api/** rewrite and Express Cloud Function ("app" in asia-south1).'
+        );
+        if (hasMoreCandidates) {
+          console.warn(
+            `[MagicLinkService] Primary signing route (${endpointUrl}) returned HTTP ${response.status}; retrying via Cloud Function fallback.`
+          );
+          continue;
+        }
+        throw lastError;
+      }
+
+      const payload = (await response.json().catch(() => ({}))) as Partial<ServerSignResponse>;
+      if (!response.ok || !payload.ok || !payload.token || !payload.tokenHash) {
+        throw new Error(payload.message || `Server rejected magic link token signing (HTTP ${response.status}).`);
+      }
+
+      return payload as ServerSignResponse;
+    } catch (err: any) {
+      clearTimeout(timer);
+      if (err?.name === 'AbortError') {
+        lastError = new Error('Timed out while requesting a signed magic link from the server. Please retry.');
+        if (hasMoreCandidates) continue;
+        throw lastError;
+      }
+      // Retry fallback on network/fetch failures (e.g. local proxy/CORS), but propagate server 400/401/403 rejections immediately
+      const isNetworkOrRouteError =
+        err instanceof TypeError ||
+        (typeof err?.message === 'string' && err.message.includes('returned HTTP 404'));
+      if (hasMoreCandidates && isNetworkOrRouteError) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        continue;
+      }
+      throw err;
     }
-
-    return payload as ServerSignResponse;
-  } catch (err: any) {
-    clearTimeout(timer);
-    if (err?.name === 'AbortError') {
-      throw new Error('Timed out while requesting a signed magic link from the server. Please retry.');
-    }
-    throw err;
   }
+
+  throw lastError || new Error('Unable to reach magic link signing API.');
 };
 
 /**
@@ -595,54 +1013,65 @@ const verifyTokenSignatureOnServer = async (rawToken: string): Promise<ServerVer
     return { status: 'UNREACHABLE' };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), SERVER_API_TIMEOUT_MS);
+  const candidates = buildMagicLinkApiCandidates('/api/magic-links/verify');
 
-  try {
-    const response = await fetch(`${getMagicLinkApiBaseUrl()}/api/magic-links/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      cache: 'no-store',
-      signal: controller.signal,
-      body: JSON.stringify({ token: rawToken }),
-    });
-    clearTimeout(timer);
+  for (let i = 0; i < candidates.length; i++) {
+    const endpointUrl = candidates[i];
+    const hasMoreCandidates = i < candidates.length - 1;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SERVER_API_TIMEOUT_MS);
 
-    const contentType = response.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
+    try {
+      const response = await fetch(endpointUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+        body: JSON.stringify({ token: rawToken }),
+      });
+      clearTimeout(timer);
+
+      const contentType = response.headers.get('content-type') || '';
+      if (response.status === 404 || !contentType.includes('application/json')) {
+        if (hasMoreCandidates) continue;
+        return { status: 'UNREACHABLE' };
+      }
+
+      const payload = (await response.json().catch(() => ({}))) as Record<string, any>;
+      if (response.status === 401 || response.status === 400 || payload.validSignature === false) {
+        return {
+          status: 'INVALID',
+          tokenHash: typeof payload.tokenHash === 'string' ? payload.tokenHash : undefined,
+          errorCode: typeof payload.errorCode === 'string' ? payload.errorCode : 'INVALID_SIGNATURE',
+          message:
+            typeof payload.message === 'string'
+              ? payload.message
+              : 'Invalid or forged magic link token.',
+        };
+      }
+
+      if (response.ok && payload.validSignature === true) {
+        return {
+          status: 'VALID',
+          tokenHash: typeof payload.tokenHash === 'string' ? payload.tokenHash : undefined,
+          isExpired: Boolean(payload.isExpired),
+          expiresAt: typeof payload.expiresAt === 'string' ? payload.expiresAt : undefined,
+          claims: payload.claims,
+        };
+      }
+
+      if (hasMoreCandidates) continue;
+      return { status: 'UNREACHABLE' };
+    } catch {
+      clearTimeout(timer);
+      if (hasMoreCandidates) continue;
       return { status: 'UNREACHABLE' };
     }
-
-    const payload = (await response.json().catch(() => ({}))) as Record<string, any>;
-    if (response.status === 401 || response.status === 400 || payload.validSignature === false) {
-      return {
-        status: 'INVALID',
-        tokenHash: typeof payload.tokenHash === 'string' ? payload.tokenHash : undefined,
-        errorCode: typeof payload.errorCode === 'string' ? payload.errorCode : 'INVALID_SIGNATURE',
-        message:
-          typeof payload.message === 'string'
-            ? payload.message
-            : 'Invalid or forged magic link token.',
-      };
-    }
-
-    if (response.ok && payload.validSignature === true) {
-      return {
-        status: 'VALID',
-        tokenHash: typeof payload.tokenHash === 'string' ? payload.tokenHash : undefined,
-        isExpired: Boolean(payload.isExpired),
-        expiresAt: typeof payload.expiresAt === 'string' ? payload.expiresAt : undefined,
-        claims: payload.claims,
-      };
-    }
-
-    return { status: 'UNREACHABLE' };
-  } catch {
-    clearTimeout(timer);
-    return { status: 'UNREACHABLE' };
   }
+
+  return { status: 'UNREACHABLE' };
 };
 
 const getVerifiedPortalCacheInternal = (tokenHash: string): CachedWorkerPortalSnapshot | null => {
@@ -1080,8 +1509,61 @@ const persistTokenDocumentToFirestore = async (
  * Queues a magic link token creation or update in the E2 offline sync queue (IndexedDB)
  * so it is persisted to Firestore magicLinks/{tokenHash} automatically once back online.
  */
-const queueMagicLinkForOfflineSync = async (record: WorkerAccessToken): Promise<void> => {
+const queueMagicLinkForOfflineSync = async (
+  record: WorkerAccessToken,
+  causeError?: unknown
+): Promise<boolean> => {
   const firestorePayload = toFirestoreMagicLinkDoc(record);
+
+  if (causeError) {
+    const errorCode = extractSyncErrorCode(causeError);
+    if (isPermanentSyncError(errorCode)) {
+      const errorMsg = String((causeError as any)?.message || causeError || errorCode);
+      upsertStoredToken({
+        ...record,
+        syncStatus: 'PERMANENT_FAILURE',
+        persistedToFirestore: false,
+        updatedAt: firestorePayload.updatedAt,
+      });
+      await syncService.logSyncFailure({
+        item: {
+          entityType: 'MAGIC_LINK',
+          recordId: record.tokenHash,
+          tenantId: record.tenantId,
+          workerId: record.workerId,
+          workerName: record.workerName,
+          payload: firestorePayload,
+          syncStatus: 'PERMANENT_FAILURE',
+          createdAt: record.issuedAt || firestorePayload.updatedAt,
+          offlineTimestamp: firestorePayload.updatedAt,
+          attempts: 1,
+          firestorePath: `magicLinks/${record.tokenHash}`,
+          errorCode,
+          lastError: errorMsg,
+        },
+        errorCode,
+        errorMessage: errorMsg,
+        reason: 'PERMANENT_FAILURE',
+      });
+      if (typeof window !== 'undefined') {
+        const label = record.workerName?.trim()
+          ? `magic link for ${record.workerName.trim()}`
+          : 'magic link';
+        window.dispatchEvent(
+          new CustomEvent('syncQueueToast', {
+            detail: {
+              type: 'error',
+              title: errorCode === 'permission-denied' ? 'Permission Denied' : 'Invalid Sync Data',
+              message: `Unable to save ${label}. Please contact your manager.`,
+              duration: 6000,
+            },
+          })
+        );
+      }
+      return false;
+    }
+  }
+
   upsertStoredToken({
     ...record,
     syncStatus: 'PENDING_LOCAL',
@@ -1098,8 +1580,10 @@ const queueMagicLinkForOfflineSync = async (record: WorkerAccessToken): Promise<
       record.workerName,
       firestorePayload
     );
+    return true;
   } catch (err) {
     console.warn('[MagicLinkService] Failed to enqueue magic link in E2 offline queue:', err);
+    return false;
   }
 };
 
@@ -1599,11 +2083,11 @@ export const magicLinkService = {
         tokenRecord.syncStatus = 'SYNCED';
         tokenRecord.persistedToFirestore = true;
         persistedToFirestore = true;
-      } catch {
-        tokenRecord.syncStatus = 'PENDING_LOCAL';
+      } catch (persistErr) {
         tokenRecord.persistedToFirestore = false;
-        queuedOffline = true;
-        await queueMagicLinkForOfflineSync(tokenRecord);
+        const wasQueued = await queueMagicLinkForOfflineSync(tokenRecord, persistErr);
+        tokenRecord.syncStatus = wasQueued ? 'PENDING_LOCAL' : 'PERMANENT_FAILURE';
+        queuedOffline = wasQueued;
       }
     } else {
       tokenRecord.syncStatus = 'PENDING_LOCAL';
@@ -1707,8 +2191,8 @@ export const magicLinkService = {
         updatedRecord.syncStatus = 'SYNCED';
         updatedRecord.persistedToFirestore = true;
         persistedToFirestore = true;
-      } catch {
-        await queueMagicLinkForOfflineSync(updatedRecord);
+      } catch (persistErr) {
+        await queueMagicLinkForOfflineSync(updatedRecord, persistErr);
       }
     } else {
       await queueMagicLinkForOfflineSync(updatedRecord);
@@ -1783,8 +2267,8 @@ export const magicLinkService = {
         await persistTokenDocumentToFirestore(updatedRecord);
         updatedRecord.syncStatus = 'SYNCED';
         updatedRecord.persistedToFirestore = true;
-      } catch {
-        await queueMagicLinkForOfflineSync(updatedRecord);
+      } catch (persistErr) {
+        await queueMagicLinkForOfflineSync(updatedRecord, persistErr);
       }
     } else {
       await queueMagicLinkForOfflineSync(updatedRecord);
@@ -2310,8 +2794,8 @@ export const magicLinkService = {
       try {
         await withFirestoreTimeout(updateDoc(targetDocRef, trackingPayload), FIRESTORE_OP_TIMEOUT_MS);
       } catch {
-        persistTokenDocumentToFirestore(record).catch(() => {
-          void queueMagicLinkForOfflineSync(record!);
+        persistTokenDocumentToFirestore(record).catch((persistErr) => {
+          void queueMagicLinkForOfflineSync(record!, persistErr);
         });
       }
     } else if (!isCachedOffline) {
@@ -2521,8 +3005,8 @@ export const magicLinkService = {
     if (isDeviceOnline()) {
       try {
         await persistTokenDocumentToFirestore(revokedRecord);
-      } catch {
-        await queueMagicLinkForOfflineSync(revokedRecord);
+      } catch (persistErr) {
+        await queueMagicLinkForOfflineSync(revokedRecord, persistErr);
       }
     } else {
       await queueMagicLinkForOfflineSync(revokedRecord);
@@ -2589,8 +3073,8 @@ export const magicLinkService = {
       if (isDeviceOnline()) {
         try {
           await persistTokenDocumentToFirestore(revokedRec);
-        } catch {
-          await queueMagicLinkForOfflineSync(revokedRec);
+        } catch (persistErr) {
+          await queueMagicLinkForOfflineSync(revokedRec, persistErr);
         }
       } else {
         await queueMagicLinkForOfflineSync(revokedRec);
@@ -3473,8 +3957,8 @@ export const magicLinkService = {
     saveStoredTokens(tokens);
     for (const renewedTok of renewedPunchTokens) {
       if (isDeviceOnline() && !params.isOffline) {
-        persistTokenDocumentToFirestore(renewedTok).catch(() => {
-          void queueMagicLinkForOfflineSync(renewedTok);
+        persistTokenDocumentToFirestore(renewedTok).catch((persistErr) => {
+          void queueMagicLinkForOfflineSync(renewedTok, persistErr);
         });
       } else {
         void queueMagicLinkForOfflineSync(renewedTok);

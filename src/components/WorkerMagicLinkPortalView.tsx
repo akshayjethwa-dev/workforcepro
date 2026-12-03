@@ -33,7 +33,7 @@ import {
   getCurrentLocalMonthIso,
   getTodayLocalDateIso,
 } from '../services/workerPortalDataService';
-import { syncService } from '../services/syncService';
+import { syncService, filterQueueItemsForRole } from '../services/syncService';
 import { expenseService } from '../services/expenseService';
 import { ctcSimulatorService } from '../services/ctcSimulatorService';
 import { evaluateFnfDeadline } from '../services/fnfService';
@@ -477,19 +477,21 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
       const workerId = tokenRecord?.workerId;
       const tenantId = tokenRecord?.tenantId;
 
+      const workerScopedItems = filterQueueItemsForRole(queueItems, {
+        isAuthenticated: false,
+        role: 'WORKER',
+        tenantId,
+        workerId,
+      });
+
       const pendingIds = new Set<string>();
-      queueItems.forEach((item) => {
-        const isWorkerOfflineEntity =
-          item.entityType === 'ATTENDANCE' || item.entityType === 'EXPENSE';
-        if (!isWorkerOfflineEntity) return;
+      workerScopedItems.forEach((item) => {
         const isPending =
           item.syncStatus === 'PENDING_LOCAL' ||
           item.syncStatus === 'SYNCING' ||
           item.syncStatus === 'FAILED';
         if (!isPending) return;
-        if (!workerId || item.workerId === workerId) {
-          pendingIds.add(item.recordId || String(item.id ?? pendingIds.size));
-        }
+        pendingIds.add(item.recordId || String(item.id ?? pendingIds.size));
       });
 
       if (tenantId && workerId) {
@@ -552,7 +554,7 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
   }, [tokenRecord?.tenantId, tokenRecord?.workerId]);
 
   const handleSyncNow = async () => {
-    if (pendingSyncCount === 0 || isSyncingOffline) return;
+    if (pendingSyncCount === 0 || isSyncingOffline || !tokenRecord?.workerId) return;
 
     // Edge Case: Worker taps "Sync Now" while offline -> show tooltip
     if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
@@ -567,8 +569,8 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
 
     try {
       const result = await syncService.flushQueue({
-        workerId: tokenRecord?.workerId,
-        tenantId: tokenRecord?.tenantId,
+        workerId: tokenRecord.workerId,
+        tenantId: tokenRecord.tenantId,
       });
 
       if (result.offline) {
@@ -579,6 +581,12 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
           toast.success('All data synced.');
           setDataRefreshCount((c) => c + 1);
         }
+      } else if (
+        result.permanentFailureCount > 0 &&
+        result.failedCount === 0 &&
+        result.remainingPendingCount === 0
+      ) {
+        setSyncFailed(false);
       } else {
         setSyncFailed(true);
       }
