@@ -612,6 +612,7 @@ export async function runApiRoutingDiagnostics(
       const resp = await fetch(healthUrl, {
         method: 'GET',
         cache: 'no-store',
+        credentials: 'include',
         signal: controller.signal,
       });
       clearTimeout(timer);
@@ -680,6 +681,7 @@ export async function runApiRoutingDiagnostics(
           'X-Requested-With': 'WorkForce-Client',
         },
         cache: 'no-store',
+        credentials: 'include',
         signal: controller.signal,
         body: JSON.stringify({}),
       });
@@ -753,6 +755,7 @@ export async function runApiRoutingDiagnostics(
       const resp = await fetch(doublePrefixUrl, {
         method: 'GET',
         cache: 'no-store',
+        credentials: 'include',
         signal: controller.signal,
       });
       clearTimeout(timer);
@@ -956,6 +959,7 @@ const requestServerSignedMagicLinkToken = async (params: {
         method: 'POST',
         headers,
         cache: 'no-store',
+        credentials: 'include',
         signal: controller.signal,
         body: requestBody,
       });
@@ -1028,6 +1032,7 @@ const verifyTokenSignatureOnServer = async (rawToken: string): Promise<ServerVer
           'Content-Type': 'application/json',
         },
         cache: 'no-store',
+        credentials: 'include',
         signal: controller.signal,
         body: JSON.stringify({ token: rawToken }),
       });

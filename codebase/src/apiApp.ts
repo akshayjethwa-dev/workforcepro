@@ -42,18 +42,37 @@ export function normalizeApiPrefixMiddleware(
 const expressApp = express();
 expressApp.disable("x-powered-by");
 
-// Strict origin-allowlisted CORS (never wildcard `*` on authenticated endpoints)
+// ────────────────────────────────────────────────────────────
+// CORS: strict origin allowlist + credentials-safe
+// ────────────────────────────────────────────────────────────
 expressApp.use((req: Request, res: Response, next: NextFunction) => {
   const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
-  if (isAllowedOrigin(origin)) {
+  const allowed = isAllowedOrigin(origin);
+
+  // Always vary on Origin so intermediary caches don't serve the wrong allow-origin
+  res.setHeader("Vary", "Origin");
+
+  if (allowed && origin) {
     res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Vary", "Origin");
+    // Required whenever the browser sends `credentials: 'include'` (cookies / auth)
+    res.setHeader("Access-Control-Allow-Credentials", "true");
   }
+
+  // Reflect the browser's requested headers on preflight (robust vs. hardcoding).
+  // This prevents "Failed to fetch" when the client sends headers like
+  // `Accept`, `X-Firebase-AppCheck`, `X-Requested-With`, etc.
+  const requestedHeaders = req.headers["access-control-request-headers"];
+  if (typeof requestedHeaders === "string" && requestedHeaders.length > 0) {
+    res.setHeader("Access-Control-Allow-Headers", requestedHeaders);
+  } else {
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Authorization, X-Requested-With, Accept",
+    );
+  }
+
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader(
-    "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, X-Requested-With",
-  );
+  res.setHeader("Access-Control-Max-Age", "86400"); // cache preflight for 24h
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
 
   if (req.method === "OPTIONS") {
@@ -62,6 +81,7 @@ expressApp.use((req: Request, res: Response, next: NextFunction) => {
   }
   next();
 });
+// ────────────────────────────────────────────────────────────
 
 expressApp.use(express.json({ limit: "64kb" }));
 
@@ -70,7 +90,6 @@ expressApp.use(normalizeApiPrefixMiddleware);
 
 /**
  * GET /api/health (and /health)
- * Diagnostic endpoint used to verify Hosting -> Cloud Function rewrite & prefix handling.
  */
 expressApp.get("/health", (_req: Request, res: Response) => {
   res.status(200).json({
@@ -91,7 +110,6 @@ expressApp.get("/health", (_req: Request, res: Response) => {
 
 /**
  * POST /api/magic-links/sign (and /magic-links/sign)
- * Server-side HS256 JWT minting for worker magic links.
  */
 expressApp.post("/magic-links/sign", async (req: Request, res: Response) => {
   const body =
@@ -146,7 +164,6 @@ expressApp.post("/magic-links/sign", async (req: Request, res: Response) => {
     return;
   }
 
-  // Authenticate caller: require verified Firebase ID token for non-demo tenants.
   const authHeader =
     typeof req.headers.authorization === "string" ? req.headers.authorization : "";
   const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
@@ -197,7 +214,6 @@ expressApp.post("/magic-links/sign", async (req: Request, res: Response) => {
 
 /**
  * POST /api/magic-links/verify (and /magic-links/verify)
- * Session-independent server-side JWT signature verification.
  */
 expressApp.post("/magic-links/verify", (req: Request, res: Response) => {
   const body =
@@ -245,7 +261,6 @@ expressApp.post("/magic-links/verify", (req: Request, res: Response) => {
 
 /**
  * GET/POST /api/magic-links/scoped (and /magic-links/scoped/:token/:scope?)
- * Scope-enforced worker portal data endpoint.
  */
 async function handleScopedRequest(req: Request, res: Response): Promise<void> {
   const bodyObj =
@@ -326,6 +341,9 @@ export const app = onRequest(
   {
     region: CLOUD_FUNCTION_REGION,
     maxInstances: 10,
+    // IMPORTANT: `onRequest` v2 is public by default in fresh projects, but some
+    // org policies force it private. If you keep seeing ERR_FAILED after
+    // deploying this file, run the IAM command in step 5 below.
   },
   expressApp,
 );
