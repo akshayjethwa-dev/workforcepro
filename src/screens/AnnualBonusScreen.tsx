@@ -22,11 +22,14 @@ import { dbService } from '../services/db';
 import {
   BONUS_CALCULATION_CEILING,
   BONUS_ELIGIBILITY_CEILING,
+  CUSTOM_BONUS_RANGE_WARNING,
   MAX_STATUTORY_BONUS_PCT,
   MIN_STATUTORY_BONUS_PCT,
+  ZERO_BONUS_EXEMPTION_WARNING,
   calculateAnnualBonusRun,
   exportBonusRegistersWorkbook,
   getBonusOffCycleRuns,
+  isBonusRateOutsideStatutoryRange,
   saveBonusOffCycleRun,
   updateBonusRunStatus,
 } from '../services/annualBonusService';
@@ -69,6 +72,10 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
     ).padStart(2, '0')}`;
   });
   const [bonusRatePct, setBonusRatePct] = useState<number>(MIN_STATUTORY_BONUS_PCT);
+  const [bonusRateInput, setBonusRateInput] = useState<string>(String(MIN_STATUTORY_BONUS_PCT));
+  const [applyCustomRateOverride, setApplyCustomRateOverride] = useState<boolean>(false);
+  const [customRateReason, setCustomRateReason] = useState<string>('');
+  const [includeAbove21kOptIn, setIncludeAbove21kOptIn] = useState<boolean>(false);
   const [surplusInput, setSurplusInput] = useState<BonusAllocableSurplusInput>({
     financialYear: '2025-26',
     companyType: 'DOMESTIC_60_PCT',
@@ -127,6 +134,25 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
   const companyAddress =
     orgSettings?.baseLocation?.address || 'Plot 42, MIDC Industrial Area, Pune, Maharashtra';
 
+  const isOutsideStatutoryRange = isBonusRateOutsideStatutoryRange(bonusRatePct);
+  const isZeroRate = bonusRatePct === 0;
+  const isLossMakingRateOverride =
+    surplusInput.isEmployerLossMaking && Math.abs(bonusRatePct - MIN_STATUTORY_BONUS_PCT) >= 0.01;
+  const requiresCustomRateOverride = isOutsideStatutoryRange || isLossMakingRateOverride;
+  const isCustomRateBlocked = requiresCustomRateOverride && !applyCustomRateOverride;
+
+  const updateBonusRate = (nextRate: number) => {
+    const safeRate = Number.isFinite(nextRate) ? Math.max(0, Math.min(100, Math.round(nextRate * 100) / 100)) : 0;
+    setBonusRatePct(safeRate);
+    setBonusRateInput(String(safeRate));
+    if (
+      !isBonusRateOutsideStatutoryRange(safeRate) &&
+      !(surplusInput.isEmployerLossMaking && Math.abs(safeRate - MIN_STATUTORY_BONUS_PCT) >= 0.01)
+    ) {
+      setApplyCustomRateOverride(false);
+    }
+  };
+
   const liveRun = useMemo(() => {
     return calculateAnnualBonusRun({
       tenantId,
@@ -134,6 +160,9 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
       payoutDate,
       workers,
       bonusRatePct,
+      applyCustomRateOverride,
+      includeAbove21kOptIn,
+      customRateReason,
       surplusInput: { ...surplusInput, financialYear },
       exGratiaMap,
       workedDaysOverrideMap,
@@ -150,6 +179,9 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
     payoutDate,
     workers,
     bonusRatePct,
+    applyCustomRateOverride,
+    includeAbove21kOptIn,
+    customRateReason,
     surplusInput,
     exGratiaMap,
     workedDaysOverrideMap,
@@ -184,6 +216,10 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
       toast.warning('No employees found to process bonus run.');
       return;
     }
+    if (isCustomRateBlocked) {
+      toast.error('Please check "Apply Custom Rate" to proceed with a custom bonus rate override.');
+      return;
+    }
     setSavingRun(true);
     try {
       const nowIso = new Date().toISOString();
@@ -195,14 +231,15 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
       await saveBonusOffCycleRun(recordToSave, actorEmail);
       const refreshed = await getBonusOffCycleRuns(tenantId);
       setSavedRuns(refreshed);
+      const overrideNote = requiresCustomRateOverride ? ' (Custom Rate override logged to audit trail)' : '';
       if (targetStatus === 'DISBURSED') {
         toast.success(
-          `Off-cycle bonus disbursed for FY ${financialYear}: ₹${recordToSave.totalNetOffCycleDisbursed.toLocaleString(
+          `Off-cycle bonus disbursed for FY ${financialYear} @ ${recordToSave.bonusRatePct}%: ₹${recordToSave.totalNetOffCycleDisbursed.toLocaleString(
             'en-IN'
-          )} net (TDS ₹${recordToSave.totalBonusTdsDeducted.toLocaleString('en-IN')}).`
+          )} net${overrideNote}.`
         );
       } else {
-        toast.success(`Saved draft off-cycle bonus run for FY ${financialYear}.`);
+        toast.success(`Saved draft off-cycle bonus run for FY ${financialYear}${overrideNote}.`);
       }
       setActiveTab('HISTORY');
     } catch (err: any) {
@@ -223,6 +260,10 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
   };
 
   const handleExportWorkbook = (runToExport: BonusOffCycleRun = liveRun) => {
+    if (runToExport === liveRun && isCustomRateBlocked) {
+      toast.error('Please check "Apply Custom Rate" before exporting Forms A–D with a custom rate.');
+      return;
+    }
     try {
       const fileName = exportBonusRegistersWorkbook(runToExport);
       toast.success(`Downloaded ${fileName} (Forms A, B, C, D).`);
@@ -334,8 +375,9 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
           <button
             type="button"
             onClick={() => handleSaveRun('DISBURSED')}
-            disabled={savingRun}
-            className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            disabled={savingRun || isCustomRateBlocked}
+            title={isCustomRateBlocked ? 'Check "Apply Custom Rate" to confirm custom rate override' : undefined}
+            className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <Send size={13} />
             <span>Disburse Off-Cycle Bonus</span>
@@ -387,28 +429,47 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
         </div>
       </div>
 
-      {/* LOSS-MAKING FORM C EXEMPTION BANNER */}
+      {/* LOSS-MAKING / 0% RATE LEGAL EXEMPTION BANNER */}
       {liveRun.formCExemptionRequired && (
         <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-amber-950">
           <div className="flex items-start gap-3">
             <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
             <div className="text-xs">
               <div className="font-bold">
-                Employer Loss-Making Mode Active — Statutory Form C Exemption Filing Required
+                {liveRun.isEmployerLossMaking && liveRun.isZeroRateExemptionRequired
+                  ? 'Employer Loss-Making & 0% Bonus Rate — Statutory Legal Exemption Form Required'
+                  : liveRun.isEmployerLossMaking
+                    ? 'Employer Loss-Making Mode Active — Statutory Form C Exemption Filing Required'
+                    : '0% Custom Bonus Rate — Statutory Legal Exemption Form Required'}
               </div>
               <p className="mt-0.5 text-amber-900">
-                Applying 8.33% statutory minimum bonus without positive profit / allocable surplus. Deficiency of{' '}
-                <span className="font-mono font-bold tabular-nums">
-                  ₹{liveRun.formB[liveRun.formB.length - 1]?.setOffForYear.toLocaleString('en-IN') || 0}
-                </span>{' '}
-                is carried forward as Set-Off in Form B. File statutory exemption Form C before {win.statutoryDeadlineDate}.
+                {liveRun.isEmployerLossMaking ? (
+                  <>
+                    Applying{' '}
+                    <span className="font-mono font-bold tabular-nums">{liveRun.bonusRatePct}%</span>{' '}
+                    {Math.abs(liveRun.bonusRatePct - 8.33) < 0.01
+                      ? 'statutory minimum bonus'
+                      : 'custom overridden bonus rate (statutory minimum is 8.33%)'}{' '}
+                    without positive profit / allocable surplus. Deficiency of{' '}
+                    <span className="font-mono font-bold tabular-nums">
+                      ₹{liveRun.formB[liveRun.formB.length - 1]?.setOffForYear.toLocaleString('en-IN') || 0}
+                    </span>{' '}
+                    is carried forward as Set-Off in Form B. File statutory exemption Form C before {win.statutoryDeadlineDate}.
+                  </>
+                ) : (
+                  <>
+                    Statutory bonus (minimum 8.33%) is mandatory for eligible employees under the Payment of Bonus Act.
+                    Applying <span className="font-mono font-bold tabular-nums">0%</span> requires filing a legal
+                    exemption form before {win.statutoryDeadlineDate} and is recorded in the deviation footnote across Forms A–D.
+                  </>
+                )}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <input
               type="text"
-              placeholder="Form C Exemption Ref #"
+              placeholder="Legal Exemption Ref #"
               value={surplusInput.formCExemptionFiledRef || ''}
               onChange={(e) =>
                 setSurplusInput((prev) => ({ ...prev, formCExemptionFiledRef: e.target.value }))
@@ -435,13 +496,15 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
 
         <div className="bg-white p-4 rounded-xl border border-slate-200">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-            Eligible Headcount (≤ ₹21k)
+            {includeAbove21kOptIn ? 'Covered Headcount (Incl. >₹21k Opt-In)' : 'Eligible Headcount (≤ ₹21k)'}
           </div>
           <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
             {liveRun.eligibleCount} / {liveRun.items.length}
           </div>
           <div className="text-xs text-slate-500 mt-1 font-mono tabular-nums">
-            {liveRun.disqualifiedAbove21kCount} Disqualified (&gt; ₹21k/mo)
+            {includeAbove21kOptIn
+              ? `${liveRun.includedAbove21kCount || 0} Opted-In (> ₹21k/mo)`
+              : `${liveRun.disqualifiedAbove21kCount} Filtered Out (> ₹21k/mo)`}
           </div>
         </div>
 
@@ -472,67 +535,116 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
 
       {/* BONUS RATE, ALLOCABLE SURPLUS & LOSS-MAKING CONTROLS */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-100 pb-4">
-          <div className="space-y-1.5 flex-1">
+        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 border-b border-slate-100 pb-4">
+          <div className="space-y-2 flex-1">
             <div className="flex flex-wrap items-center gap-3">
-              <label htmlFor="bonus-rate-range" className="text-xs font-semibold text-slate-700">
-                Declared Statutory Bonus Rate
+              <label htmlFor="bonus-rate-input" className="text-xs font-semibold text-slate-700">
+                Bonus Rate (%)
               </label>
-              <span className="font-mono tabular-nums text-sm font-bold text-slate-900">
-                {liveRun.bonusRatePct.toFixed(2)}%
+              <div className="relative inline-flex items-center">
+                <input
+                  id="bonus-rate-input"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={0.01}
+                  value={bonusRateInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setBonusRateInput(raw);
+                    if (raw === '') return;
+                    const parsed = parseFloat(raw);
+                    if (Number.isFinite(parsed)) {
+                      const clamped = Math.max(0, Math.min(100, Math.round(parsed * 100) / 100));
+                      setBonusRatePct(clamped);
+                      if (
+                        !isBonusRateOutsideStatutoryRange(clamped) &&
+                        !(surplusInput.isEmployerLossMaking && Math.abs(clamped - MIN_STATUTORY_BONUS_PCT) >= 0.01)
+                      ) {
+                        setApplyCustomRateOverride(false);
+                      }
+                    }
+                  }}
+                  onBlur={() => setBonusRateInput(String(bonusRatePct))}
+                  className={`w-24 h-9 pl-2.5 pr-6 border rounded-lg text-sm font-mono tabular-nums font-bold outline-none transition-colors ${
+                    isOutsideStatutoryRange
+                      ? 'border-amber-400 bg-amber-50/70 text-amber-950 focus:border-amber-600'
+                      : 'border-slate-300 bg-white text-slate-900 focus:border-slate-600'
+                  }`}
+                />
+                <span className="absolute right-2.5 text-xs font-mono font-bold text-slate-500 pointer-events-none">
+                  %
+                </span>
+              </div>
+              <span className="text-[11px] font-mono text-slate-500">
+                Statutory band: {MIN_STATUTORY_BONUS_PCT}%–{MAX_STATUTORY_BONUS_PCT}%
               </span>
-              {surplusInput.isEmployerLossMaking && (
-                <span className="text-[11px] font-mono text-amber-700">
-                  Locked to 8.33% minimum (Loss-Making)
+              {isOutsideStatutoryRange && (
+                <span className="text-[11px] font-mono font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded">
+                  Custom Rate
                 </span>
               )}
             </div>
+
             <div className="flex flex-wrap items-center gap-3">
               <input
                 id="bonus-rate-range"
                 type="range"
-                min={MIN_STATUTORY_BONUS_PCT}
-                max={MAX_STATUTORY_BONUS_PCT}
+                min={0}
+                max={35}
                 step={0.01}
-                disabled={surplusInput.isEmployerLossMaking}
-                value={surplusInput.isEmployerLossMaking ? MIN_STATUTORY_BONUS_PCT : bonusRatePct}
-                onChange={(e) => setBonusRatePct(Number(e.target.value))}
-                className="w-56 accent-slate-900 cursor-pointer disabled:opacity-40"
+                value={Math.min(35, bonusRatePct)}
+                onChange={(e) => updateBonusRate(Number(e.target.value))}
+                className="w-56 accent-slate-900 cursor-pointer"
               />
               <div className="flex items-center gap-1.5 flex-wrap">
-                {[8.33, 10, 12, 15, 20].map((preset) => (
+                {[0, 8.33, 10, 12, 15, 20, 25].map((preset) => (
                   <button
                     key={preset}
                     type="button"
-                    disabled={surplusInput.isEmployerLossMaking && preset !== 8.33}
-                    onClick={() => setBonusRatePct(preset)}
-                    className={`px-2 py-1 rounded text-[11px] font-mono font-semibold border cursor-pointer disabled:opacity-40 ${
-                      Math.abs(liveRun.bonusRatePct - preset) < 0.01
-                        ? 'bg-slate-900 text-white border-slate-900'
+                    onClick={() => updateBonusRate(preset)}
+                    className={`px-2 py-1 rounded text-[11px] font-mono font-semibold border cursor-pointer ${
+                      Math.abs(bonusRatePct - preset) < 0.01
+                        ? isBonusRateOutsideStatutoryRange(preset)
+                          ? 'bg-amber-700 text-white border-amber-700'
+                          : 'bg-slate-900 text-white border-slate-900'
                         : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                     }`}
                   >
-                    {preset}%{preset === 8.33 ? ' Min' : preset === 20 ? ' Max' : ''}
+                    {preset}%
+                    {preset === 0
+                      ? ' Exempt'
+                      : preset === 8.33
+                      ? ' Min'
+                      : preset === 20
+                      ? ' Max'
+                      : preset === 25
+                      ? ' Custom'
+                      : ''}
                   </button>
                 ))}
               </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-col sm:flex-row lg:flex-col xl:flex-row flex-wrap items-stretch sm:items-center gap-2.5">
             <label className="flex items-center gap-2 px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer text-xs font-semibold text-slate-800">
               <input
                 type="checkbox"
                 checked={surplusInput.isEmployerLossMaking}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextLoss = e.target.checked;
                   setSurplusInput((prev) => ({
                     ...prev,
-                    isEmployerLossMaking: e.target.checked,
-                  }))
-                }
+                    isEmployerLossMaking: nextLoss,
+                  }));
+                  if (nextLoss && !isOutsideStatutoryRange) {
+                    updateBonusRate(MIN_STATUTORY_BONUS_PCT);
+                  }
+                }}
                 className="accent-amber-600"
               />
-              <span>Employer Loss-Making (8.33% Min + Form C Exemption)</span>
+              <span>Employer Loss-Making (8.33% Statutory Min)</span>
             </label>
 
             <select
@@ -550,6 +662,143 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
               <option value="NON_DOMESTIC_67_PCT">Non-Domestic (67% Allocable)</option>
             </select>
           </div>
+        </div>
+
+        {/* YELLOW WARNING & APPLY CUSTOM RATE OVERRIDE PANEL */}
+        {requiresCustomRateOverride && (
+          <div
+            role="alert"
+            className="bg-amber-50 border-2 border-amber-400 rounded-xl p-4 space-y-3 text-amber-950"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 flex-1 min-w-0">
+                <AlertTriangle size={18} className="text-amber-700 shrink-0 mt-0.5" />
+                <div className="space-y-1 min-w-0">
+                  {isOutsideStatutoryRange && (
+                    <p className="text-sm font-extrabold text-amber-950">
+                      {CUSTOM_BONUS_RANGE_WARNING}
+                    </p>
+                  )}
+                  {isZeroRate && (
+                    <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-xs font-bold text-rose-900">
+                      {ZERO_BONUS_EXEMPTION_WARNING}
+                    </div>
+                  )}
+                  {isLossMakingRateOverride && (
+                    <p className="text-xs text-amber-900 leading-relaxed">
+                      <strong>Profitability Notice:</strong> The Payment of Bonus Act mandates 8.33% even if the company makes a loss (with statutory exemptions). Proceeding at{' '}
+                      <span className="font-mono font-bold">{bonusRatePct}%</span> will be logged in the audit trail and noted on Forms A–D.
+                    </p>
+                  )}
+                  <p className="text-xs text-amber-900">
+                    Generated statutory forms (Form A, B, C, and D) will reflect the actual rate applied (
+                    <span className="font-mono font-bold">{bonusRatePct}%</span>) along with a statutory deviation footnote.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => updateBonusRate(MIN_STATUTORY_BONUS_PCT)}
+                className="px-3 py-1.5 rounded-lg bg-white hover:bg-amber-100 border border-amber-300 text-xs font-bold text-amber-950 shrink-0 cursor-pointer"
+              >
+                Reset to 8.33%
+              </button>
+            </div>
+
+            <div className="bg-white rounded-lg border border-amber-300 p-3 space-y-2.5">
+              <label
+                htmlFor="apply-custom-rate-override"
+                className="flex items-start gap-2.5 cursor-pointer select-none"
+              >
+                <input
+                  id="apply-custom-rate-override"
+                  type="checkbox"
+                  checked={applyCustomRateOverride}
+                  onChange={(e) => setApplyCustomRateOverride(e.target.checked)}
+                  className="w-4 h-4 mt-0.5 accent-amber-700 rounded shrink-0 cursor-pointer"
+                />
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-slate-900">
+                      Apply Custom Rate ({bonusRatePct}%)
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
+                        applyCustomRateOverride
+                          ? 'bg-amber-100 text-amber-900'
+                          : 'bg-amber-50 text-amber-800 border border-amber-300'
+                      }`}
+                    >
+                      {applyCustomRateOverride ? 'Override Confirmed' : 'Required to Proceed'}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-500 block mt-0.5">
+                    Confirms deviation from the statutory 8.33%–20% range and logs a <span className="font-mono font-semibold">COMPLIANCE_OVERRIDE</span> audit event.
+                  </span>
+                </div>
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Policy / Override Reason (Logged on Forms A–D &amp; Audit)
+                  </label>
+                  <input
+                    type="text"
+                    value={customRateReason}
+                    onChange={(e) => setCustomRateReason(e.target.value)}
+                    placeholder={
+                      isZeroRate
+                        ? 'e.g., Sec 36 exemption / infancy exemption'
+                        : bonusRatePct > MAX_STATUTORY_BONUS_PCT
+                        ? 'e.g., Company ex-gratia bonus policy'
+                        : 'e.g., Approved settlement / custom policy'
+                    }
+                    className="w-full h-8 px-2.5 border border-slate-200 rounded-lg text-xs text-slate-900 outline-none focus:border-amber-600"
+                  />
+                </div>
+                {isZeroRate && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-rose-800 mb-1">
+                      Legal Exemption Form Ref # (Recommended for 0%)
+                    </label>
+                    <input
+                      type="text"
+                      value={surplusInput.formCExemptionFiledRef || ''}
+                      onChange={(e) =>
+                        setSurplusInput((prev) => ({ ...prev, formCExemptionFiledRef: e.target.value }))
+                      }
+                      placeholder="e.g., EXEMPT-2026-001"
+                      className="w-full h-8 px-2.5 border border-rose-300 rounded-lg text-xs font-mono text-slate-900 outline-none focus:border-rose-600"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* EMPLOYEE ELIGIBILITY (> ₹21,000/mo) EXPLICIT EMPLOYER OPT-IN */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200">
+          <label className="flex items-start sm:items-center gap-2.5 cursor-pointer text-xs text-slate-800">
+            <input
+              type="checkbox"
+              checked={includeAbove21kOptIn}
+              onChange={(e) => setIncludeAbove21kOptIn(e.target.checked)}
+              className="w-4 h-4 mt-0.5 sm:mt-0 accent-slate-900 rounded shrink-0 cursor-pointer"
+            />
+            <span>
+              <strong className="font-semibold">Include employees earning &gt; ₹21,000/month</strong>{' '}
+              <span className="text-slate-500">
+                (Optional employer opt-in — by default, &gt;₹21k employees are filtered out even with a custom rate)
+              </span>
+            </span>
+          </label>
+          <span className="text-[11px] font-mono text-slate-600 shrink-0">
+            {includeAbove21kOptIn
+              ? `${liveRun.includedAbove21kCount || 0} >₹21k Included`
+              : `${liveRun.disqualifiedAbove21kCount} >₹21k Excluded`}
+          </span>
         </div>
 
         {/* Form A Financial Inputs */}
@@ -652,8 +901,8 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
             <button
               type="button"
               onClick={() => handleSaveRun('DRAFT')}
-              disabled={savingRun}
-              className="h-8 px-3 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer"
+              disabled={savingRun || isCustomRateBlocked}
+              className="h-8 px-3 bg-white hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer"
             >
               <Save size={13} />
               <span>Save Draft Run</span>
@@ -748,7 +997,11 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                           {item.designation} · {item.department}
                         </div>
                         <div className="mt-0.5 font-mono text-[10px]">
-                          {item.isStatutoryEligible ? (
+                          {item.includedViaAbove21kOptIn ? (
+                            <span className="text-blue-700 font-semibold">
+                              EMPLOYER OPT-IN (&gt; ₹21k){item.isPartYearProrated ? ' · PRO-RATED' : ''}
+                            </span>
+                          ) : item.isStatutoryEligible ? (
                             <span className="text-emerald-700 font-semibold">
                               STATUTORY ELIGIBLE{item.isPartYearProrated ? ' · PRO-RATED' : ''}
                             </span>
@@ -781,7 +1034,9 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                   minWidth: 'min-w-[115px]',
                   render: (item) => {
                     const isOver21k = item.eligibilityStatus === 'DISQUALIFIED_ABOVE_21K';
-                    return item.isStatutoryEligible ? (
+                    return item.includedViaAbove21kOptIn ? (
+                      <span className="text-[11px] font-bold text-blue-700">Opt-In (&gt;₹21k)</span>
+                    ) : item.isStatutoryEligible ? (
                       <span className="text-[11px] font-bold text-emerald-700">Eligible</span>
                     ) : isOver21k ? (
                       <span className="text-[11px] font-bold text-amber-700">Ex-Gratia</span>
@@ -798,14 +1053,18 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                   numeric: true,
                   minWidth: 'min-w-[140px]',
                   render: (item) => {
-                    const isOver21k = item.eligibilityStatus === 'DISQUALIFIED_ABOVE_21K';
+                    const isOver21k = item.monthlyGrossEarning > BONUS_ELIGIBILITY_CEILING;
                     return (
                       <div>
                         <div className={isOver21k ? 'text-amber-700 font-semibold' : 'text-slate-900'}>
                           ₹{item.monthlyGrossEarning.toLocaleString('en-IN')}
                         </div>
                         <div className="text-[10px] text-slate-400">
-                          {isOver21k ? 'Above ₹21,000' : 'Within ₹21,000'}
+                          {item.includedViaAbove21kOptIn
+                            ? 'Above ₹21,000 (Opt-In)'
+                            : isOver21k
+                            ? 'Above ₹21,000'
+                            : 'Within ₹21,000'}
                         </div>
                       </div>
                     );
@@ -1059,22 +1318,38 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                         ₹{liveRun.formA.allocableSurplus.toLocaleString('en-IN')}
                       </td>
                     </tr>
+                    <tr className="bg-slate-50">
+                      <td className="py-2.5 px-4 font-semibold text-slate-700">
+                        Actual Bonus Rate Applied
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
+                        {liveRun.bonusRatePct}%
+                      </td>
+                    </tr>
                   </tbody>
                 </table>
+                {liveRun.deviationFootnote && (
+                  <div className="max-w-2xl p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950">
+                    <strong>Footnote (Form A):</strong> {liveRun.deviationFootnote}
+                  </div>
+                )}
               </div>
             )}
 
             {activeFormTab === 'FORM_B' && (
               <div className="space-y-3 overflow-x-auto">
-                <div className="text-xs text-slate-600">
-                  <strong>Form B</strong> — Set-On and Set-Off of Allocable Surplus (Section 15).
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                  <span>
+                    <strong>Form B</strong> — Set-On and Set-Off of Allocable Surplus (Section 15) · Applied Rate:{' '}
+                    <strong className="font-mono text-slate-900">{liveRun.bonusRatePct}%</strong>.
+                  </span>
                 </div>
                 <table className="w-full text-left border border-slate-200 text-xs">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase text-slate-500">
                       <th className="py-2.5 px-3">Accounting Year</th>
                       <th className="py-2.5 px-3 text-right">Allocable Surplus</th>
-                      <th className="py-2.5 px-3 text-right">Bonus Payable</th>
+                      <th className="py-2.5 px-3 text-right">Bonus Payable ({liveRun.bonusRatePct}%)</th>
                       <th className="py-2.5 px-3 text-right">Set-On</th>
                       <th className="py-2.5 px-3 text-right">Set-Off</th>
                       <th className="py-2.5 px-3 text-right">Net Set-On C/F</th>
@@ -1111,6 +1386,11 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                     ))}
                   </tbody>
                 </table>
+                {liveRun.deviationFootnote && (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950">
+                    <strong>Footnote (Form B):</strong> {liveRun.deviationFootnote}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1118,11 +1398,17 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
               <div className="space-y-3 overflow-x-auto">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                   <span>
-                    <strong>Form C</strong> — Register of Bonus Paid to Employees (strictly excludes disqualified &gt;₹21,000/mo ex-gratia payouts).
+                    <strong>Form C</strong> — Register of Bonus Paid to Employees @{' '}
+                    <strong className="font-mono text-slate-900">{liveRun.bonusRatePct}%</strong>{' '}
+                    {liveRun.includeAbove21kOptIn
+                      ? '(includes >₹21,000/mo employer opt-in employees).'
+                      : '(strictly excludes disqualified >₹21,000/mo ex-gratia payouts).'}
                   </span>
                   {liveRun.formCExemptionRequired && (
                     <span className="font-mono font-bold text-amber-700">
-                      Form C Statutory Exemption Filing Required (Loss-Making)
+                      {liveRun.isZeroRateExemptionRequired
+                        ? 'Legal Exemption Form Required (0% Rate)'
+                        : 'Form C Statutory Exemption Filing Required (Loss-Making)'}
                     </span>
                   )}
                 </div>
@@ -1139,7 +1425,7 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                         <th className="py-2.5 px-3">Designation</th>
                         <th className="py-2.5 px-3 text-right">Days Worked</th>
                         <th className="py-2.5 px-3 text-right">Capped Wages</th>
-                        <th className="py-2.5 px-3 text-right">Bonus Payable</th>
+                        <th className="py-2.5 px-3 text-right">Bonus Payable ({liveRun.bonusRatePct}%)</th>
                         <th className="py-2.5 px-3 text-right">TDS Deducted</th>
                         <th className="py-2.5 px-3 text-right">Net Paid</th>
                         <th className="py-2.5 px-3">Payment Date &amp; Remarks</th>
@@ -1178,6 +1464,11 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                     </tbody>
                   </table>
                 )}
+                {liveRun.deviationFootnote && (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950">
+                    <strong>Footnote (Form C):</strong> {liveRun.deviationFootnote}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1201,7 +1492,11 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                       </td>
                     </tr>
                     <tr>
-                      <td className="py-2.5 px-4 text-slate-600">Total Statutory Eligible Employees (≤ ₹21,000/mo)</td>
+                      <td className="py-2.5 px-4 text-slate-600">
+                        {liveRun.includeAbove21kOptIn
+                          ? 'Total Covered Employees (Includes > ₹21,000/mo Employer Opt-In)'
+                          : 'Total Statutory Eligible Employees (≤ ₹21,000/mo)'}
+                      </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold">
                         {liveRun.formD.totalEligibleEmployees}
                       </td>
@@ -1213,9 +1508,14 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                       </td>
                     </tr>
                     <tr>
-                      <td className="py-2.5 px-4 text-slate-600">Bonus Percentage Declared</td>
+                      <td className="py-2.5 px-4 text-slate-600">Bonus Percentage Declared / Applied</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold">
                         {liveRun.formD.bonusPercentageDeclared}%
+                        {liveRun.formD.isCustomRateDeviation && (
+                          <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-900">
+                            Custom Deviation
+                          </span>
+                        )}
                       </td>
                     </tr>
                     <tr className="bg-slate-50">
@@ -1234,7 +1534,7 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                       </td>
                     </tr>
                     <tr>
-                      <td className="py-2.5 px-4 text-slate-600">Statutory Exemption Form (Form C)</td>
+                      <td className="py-2.5 px-4 text-slate-600">Statutory / Legal Exemption Form</td>
                       <td className="py-2.5 px-4 text-right font-mono">
                         {liveRun.formD.formCExemptionRequired
                           ? `REQUIRED (${liveRun.formD.formCExemptionFiledRef || 'Pending Filing'})`
@@ -1251,6 +1551,11 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                     </tr>
                   </tbody>
                 </table>
+                {liveRun.deviationFootnote && (
+                  <div className="max-w-3xl p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950">
+                    <strong>Footnote (Form D):</strong> {liveRun.deviationFootnote}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1299,11 +1604,19 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                       >
                         {run.status}
                       </span>
+                      {run.isCustomRateOutsideRange && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-300">·</span>
+                          <span className="font-mono text-xs text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded font-semibold">
+                            Custom Rate ({run.bonusRatePct}%)
+                          </span>
+                        </>
+                      )}
                       {run.formCExemptionRequired && (
                         <>
                           <span aria-hidden="true" className="text-slate-300">·</span>
                           <span className="font-mono text-xs text-amber-700 font-semibold">
-                            Form C Exemption Flagged
+                            {run.isZeroRateExemptionRequired ? '0% Exemption Required' : 'Form C Exemption Flagged'}
                           </span>
                         </>
                       )}
@@ -1321,6 +1634,11 @@ export const AnnualBonusScreen: React.FC<Props> = ({ onNavigate }) => {
                       <span aria-hidden="true" className="text-slate-300">·</span>
                       <span>TDS: ₹{run.totalBonusTdsDeducted.toLocaleString('en-IN')}</span>
                     </div>
+                    {run.deviationFootnote && (
+                      <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1 mt-1">
+                        {run.deviationFootnote}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">

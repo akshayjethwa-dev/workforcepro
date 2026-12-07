@@ -8,11 +8,262 @@ import {
   Scale,
 } from 'lucide-react';
 import { WageStructureAuditResult } from '../types/index';
+import {
+  formatMinimumWageSoftWarning,
+  MINIMUM_WAGE_OVERRIDE_REASON_PRESETS,
+  MINIMUM_WAGE_OVERRIDE_STATEMENT,
+  MINIMUM_WAGE_PF_ESI_IMPACT_WARNING,
+} from '../services/wageStructureValidationService';
+
+export interface MinimumWageOverrideBannerProps {
+  id?: string;
+  salaryMonthlyEquivalent: number;
+  state: string;
+  wageZone?: string;
+  skillLabel?: string;
+  scheduledEmployment?: string;
+  statutoryMinimumWageMonthly: number;
+  statutoryMinimumWageDaily?: number;
+  notificationDate?: string;
+  notificationRef?: string;
+  wageType?: 'MONTHLY' | 'DAILY';
+  dailyRateEntered?: number;
+  dailyMultiplier?: 26 | 30;
+  isOnProbation?: boolean;
+  midMonthRevisionInfo?: WageStructureAuditResult['midMonthRevisionInfo'];
+  overrideChecked: boolean;
+  onOverrideCheckedChange: (checked: boolean) => void;
+  overrideReason: string;
+  onOverrideReasonChange: (reason: string) => void;
+  overrideCheckboxError?: string;
+  overrideReasonError?: string;
+  onMatchMinimumWage?: () => void;
+  matchButtonLabel?: string;
+  showOverrideControls?: boolean;
+}
+
+export const MinimumWageOverrideBanner: React.FC<MinimumWageOverrideBannerProps> = ({
+  id = 'worker-min-wage-warning',
+  salaryMonthlyEquivalent,
+  state,
+  wageZone,
+  skillLabel,
+  scheduledEmployment,
+  statutoryMinimumWageMonthly,
+  statutoryMinimumWageDaily,
+  notificationDate,
+  notificationRef,
+  wageType = 'MONTHLY',
+  dailyRateEntered,
+  dailyMultiplier = 26,
+  isOnProbation = false,
+  midMonthRevisionInfo,
+  overrideChecked,
+  onOverrideCheckedChange,
+  overrideReason,
+  onOverrideReasonChange,
+  overrideCheckboxError,
+  overrideReasonError,
+  onMatchMinimumWage,
+  matchButtonLabel,
+  showOverrideControls = true,
+}) => {
+  const shortfall = Math.max(0, Math.round(statutoryMinimumWageMonthly - salaryMonthlyEquivalent));
+  const warningTitle = formatMinimumWageSoftWarning(
+    salaryMonthlyEquivalent,
+    state,
+    statutoryMinimumWageMonthly
+  );
+  const isOverrideComplete = overrideChecked && overrideReason.trim().length > 0;
+
+  return (
+    <div
+      id={id}
+      role="alert"
+      className="bg-amber-50 border-2 border-amber-400 rounded-2xl p-4 shadow-xs space-y-3"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-3 flex-1 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-amber-500 text-amber-950 flex items-center justify-center shrink-0 mt-0.5 shadow-xs">
+            <AlertTriangle size={19} />
+          </div>
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md bg-amber-200/90 text-amber-950">
+                Minimum Wage Soft Warning
+              </span>
+              {wageZone && (
+                <span className="text-[11px] font-mono tabular-nums font-semibold text-amber-900">
+                  {state} · {wageZone}
+                  {skillLabel ? ` · ${skillLabel}` : ''}
+                  {scheduledEmployment ? ` · ${scheduledEmployment}` : ''}
+                </span>
+              )}
+            </div>
+
+            <p className="text-sm font-extrabold text-amber-950 leading-snug">
+              {warningTitle}
+            </p>
+
+            {/* Daily Wage Equivalent Breakdown */}
+            {wageType === 'DAILY' && typeof dailyRateEntered === 'number' && dailyRateEntered > 0 ? (
+              <p className="text-xs font-mono tabular-nums text-amber-900 bg-amber-100/80 border border-amber-300/80 rounded-lg px-2.5 py-1.5 inline-block">
+                Daily Wage Equivalent: ₹{dailyRateEntered.toLocaleString('en-IN')}/day × {dailyMultiplier} days ={' '}
+                <strong>₹{Math.round(salaryMonthlyEquivalent).toLocaleString('en-IN')}/mo</strong>{' '}
+                (Shortfall: ₹{shortfall.toLocaleString('en-IN')}/mo)
+              </p>
+            ) : (
+              <p className="text-xs font-mono tabular-nums text-amber-900">
+                State floor: ₹{statutoryMinimumWageMonthly.toLocaleString('en-IN')}/mo
+                {statutoryMinimumWageDaily
+                  ? ` (₹${statutoryMinimumWageDaily.toLocaleString('en-IN')}/day)`
+                  : ''}{' '}
+                · Shortfall: <strong>₹{shortfall.toLocaleString('en-IN')}/mo</strong>
+                {notificationDate ? ` · Notif. ${notificationDate}` : ''}
+              </p>
+            )}
+
+            {notificationRef && (
+              <p className="text-[11px] text-amber-800/90 truncate" title={notificationRef}>
+                Ref: {notificationRef}
+              </p>
+            )}
+
+            {midMonthRevisionInfo?.isRevisedInMonth && (
+              <div className="bg-white/90 border border-amber-300 rounded-xl px-3 py-2 text-[11px] font-mono tabular-nums text-amber-950">
+                <strong>Mid-Month Revision Pro-Rated (eff. {midMonthRevisionInfo.revisionDate}):</strong>{' '}
+                {midMonthRevisionInfo.daysAtPreviousRate}d @ ₹
+                {midMonthRevisionInfo.previousMonthlyFloor.toLocaleString('en-IN')} +{' '}
+                {midMonthRevisionInfo.daysAtRevisedRate}d @ ₹
+                {midMonthRevisionInfo.revisedMonthlyFloor.toLocaleString('en-IN')} ={' '}
+                <strong>₹{midMonthRevisionInfo.proratedMonthlyFloor.toLocaleString('en-IN')}/mo</strong>
+              </div>
+            )}
+
+            {isOnProbation && (
+              <p className="text-[11px] font-semibold text-amber-950">
+                Probation Notice: Employees on probation are not exempt from statutory minimum wage laws.
+              </p>
+            )}
+          </div>
+        </div>
+
+        {onMatchMinimumWage && (
+          <button
+            type="button"
+            onClick={onMatchMinimumWage}
+            className="px-3.5 py-2 rounded-xl bg-amber-800 hover:bg-amber-900 text-white text-xs font-bold shrink-0 cursor-pointer transition-colors shadow-xs"
+          >
+            {matchButtonLabel || `Set to ₹${statutoryMinimumWageMonthly.toLocaleString('en-IN')}`}
+          </button>
+        )}
+      </div>
+
+      {/* PF / ESI Statutory Impact Warning */}
+      <div className="px-3.5 py-2.5 rounded-xl bg-yellow-100/80 border border-amber-300 flex items-start gap-2 text-amber-950">
+        <Info size={15} className="text-amber-800 shrink-0 mt-0.5" />
+        <p className="text-xs leading-relaxed">
+          <strong className="font-bold">PF/ESI Impact:</strong>{' '}
+          {MINIMUM_WAGE_PF_ESI_IMPACT_WARNING.replace(/^PF\/ESI Impact:\s*/i, '')}
+        </p>
+      </div>
+
+      {/* Mandatory Compliance Override Controls */}
+      {showOverrideControls && (
+        <div className="bg-white rounded-xl border border-amber-300 p-3.5 space-y-3">
+          <div data-field="minWageOverrideAck">
+            <label className="flex items-start gap-3 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={overrideChecked}
+                onChange={(e) => onOverrideCheckedChange(e.target.checked)}
+                aria-invalid={Boolean(overrideCheckboxError)}
+                className="w-5 h-5 mt-0.5 accent-amber-700 rounded shrink-0 cursor-pointer"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-sm font-bold text-slate-900">
+                    {MINIMUM_WAGE_OVERRIDE_STATEMENT}
+                  </span>
+                  <span
+                    className={`text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md ${
+                      isOverrideComplete
+                        ? 'bg-amber-100 text-amber-900'
+                        : 'bg-amber-50 text-amber-800 border border-amber-300'
+                    }`}
+                  >
+                    {isOverrideComplete ? 'Override Ready' : 'Required to Proceed'}
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-500 block mt-0.5">
+                  Saving below minimum wage logs a <span className="font-mono font-semibold">COMPLIANCE_OVERRIDE</span> event in the audit trail.
+                </span>
+              </div>
+            </label>
+            {overrideCheckboxError && (
+              <p className="text-xs font-semibold text-rose-700 mt-1.5 ml-8">
+                {overrideCheckboxError}
+              </p>
+            )}
+          </div>
+
+          <div data-field="minWageOverrideReason" className="space-y-1.5">
+            <label className="text-xs font-bold text-slate-800 block">
+              Reason for Override <span className="text-rose-600">*</span>
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {MINIMUM_WAGE_OVERRIDE_REASON_PRESETS.map((preset) => {
+                const isSelected = overrideReason.trim().toLowerCase() === preset.toLowerCase();
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => onOverrideReasonChange(preset)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-amber-700 text-white border-amber-700'
+                        : 'bg-amber-50/70 text-amber-950 border-amber-300 hover:bg-amber-100'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              type="text"
+              value={overrideReason}
+              onChange={(e) => onOverrideReasonChange(e.target.value)}
+              placeholder='Enter reason (e.g., "Trainee stipend", "Apprentice", "Local wage agreement")'
+              aria-invalid={Boolean(overrideReasonError)}
+              className={`w-full px-3 py-2.5 min-h-11 rounded-xl border text-xs font-medium outline-none transition-colors ${
+                overrideReasonError
+                  ? 'border-rose-400 bg-rose-50/50 focus:border-rose-500'
+                  : 'border-amber-300 bg-white focus:border-amber-600 focus:ring-2 focus:ring-amber-200'
+              }`}
+            />
+            {overrideReasonError && (
+              <p className="text-xs font-semibold text-rose-700">
+                {overrideReasonError}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface Props {
   audit: WageStructureAuditResult;
   acknowledgedNonCompliant?: boolean;
   onAcknowledgeChange?: (checked: boolean) => void;
+  minimumWageOverrideChecked?: boolean;
+  onMinimumWageOverrideChange?: (checked: boolean) => void;
+  minimumWageOverrideReason?: string;
+  onMinimumWageOverrideReasonChange?: (reason: string) => void;
+  minimumWageOverrideCheckboxError?: string;
+  minimumWageOverrideReasonError?: string;
   onAutoRebalance?: () => void;
   onMatchMinimumWage?: () => void;
   compact?: boolean;
@@ -22,6 +273,12 @@ export const WageStructureValidatorCard: React.FC<Props> = ({
   audit,
   acknowledgedNonCompliant = false,
   onAcknowledgeChange,
+  minimumWageOverrideChecked = false,
+  onMinimumWageOverrideChange,
+  minimumWageOverrideReason = '',
+  onMinimumWageOverrideReasonChange,
+  minimumWageOverrideCheckboxError,
+  minimumWageOverrideReasonError,
   onAutoRebalance,
   onMatchMinimumWage,
   compact = false,
@@ -254,95 +511,37 @@ export const WageStructureValidatorCard: React.FC<Props> = ({
         </div>
       )}
 
-      {/* MINIMUM WAGE VIOLATION BLOCKING ERROR */}
+      {/* MINIMUM WAGE SOFT WARNING (OVERRIDE ALLOWED WITH ACKNOWLEDGEMENT & REASON) */}
       {audit.isMinimumWageViolation ? (
-        <div className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-4 shadow-xs space-y-2.5">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex items-start gap-3 flex-1 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-rose-700 text-white flex items-center justify-center shrink-0 mt-0.5">
-                <Scale size={18} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h5 className="text-xs sm:text-sm font-black text-rose-950 font-mono">
-                    BLOCKING ERROR: MINIMUM_WAGE_VIOLATION
-                  </h5>
-                  <span className="text-[11px] font-mono tabular-nums font-bold text-rose-800">
-                    {audit.state} · {audit.wageZone} · {audit.scheduledEmployment}
-                  </span>
-                </div>
-
-                <div className="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-                  <div className="bg-white rounded-xl px-3 py-2 border border-rose-200">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase block">
-                      Statutory Min Floor
-                    </span>
-                    <span className="font-mono tabular-nums font-black text-sm text-slate-900">
-                      ₹{audit.statutoryMinimumWageMonthly.toLocaleString('en-IN')}/mo
-                    </span>
-                    <span className="block text-[10px] font-mono tabular-nums text-slate-500">
-                      ₹{audit.statutoryMinimumWageDaily.toLocaleString('en-IN')}/day · {audit.skillCategory.replace('_', '-')}
-                    </span>
-                  </div>
-                  <div className="bg-white rounded-xl px-3 py-2 border border-rose-200">
-                    <span className="text-[10px] font-bold text-rose-700 uppercase block">
-                      Minimum Wage Gap
-                    </span>
-                    <span className="font-mono tabular-nums font-black text-sm text-rose-700">
-                      ₹{audit.minimumWageGap.toLocaleString('en-IN')}/mo
-                    </span>
-                    <span className="block text-[10px] font-mono tabular-nums text-slate-500">
-                      Basic: ₹{audit.basicPay.toLocaleString('en-IN')}/mo
-                    </span>
-                  </div>
-                  <div className="bg-white rounded-xl px-3 py-2 border border-rose-200">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase block">
-                      State Notification Date
-                    </span>
-                    <span className="font-mono tabular-nums font-bold text-sm text-slate-900">
-                      {audit.minimumWageNotificationDate}
-                    </span>
-                    <span className="block text-[10px] text-slate-500 truncate" title={audit.minimumWageNotificationRef}>
-                      {audit.minimumWageNotificationRef}
-                    </span>
-                  </div>
-                </div>
-
-                <p className="text-xs text-rose-900 mt-2">
-                  Payroll finalization is <strong>blocked</strong> under the Code on Wages until Basic Pay meets the state floor.
-                  {audit.wageType === 'DAILY' && (
-                    <span className="font-mono tabular-nums"> (Daily Basic × {audit.dailyMultiplier || 26} = ₹{audit.basicPay.toLocaleString('en-IN')}/mo)</span>
-                  )}
-                </p>
-
-                {audit.midMonthRevisionInfo?.isRevisedInMonth && (
-                  <div className="mt-2 bg-white border border-amber-200 rounded-xl px-3 py-2 text-[11px] font-mono tabular-nums text-amber-950">
-                    <strong>Mid-Month Revision Pro-Rated (eff. {audit.midMonthRevisionInfo.revisionDate}):</strong>{' '}
-                    {audit.midMonthRevisionInfo.daysAtPreviousRate}d @ ₹{audit.midMonthRevisionInfo.previousMonthlyFloor.toLocaleString('en-IN')} +{' '}
-                    {audit.midMonthRevisionInfo.daysAtRevisedRate}d @ ₹{audit.midMonthRevisionInfo.revisedMonthlyFloor.toLocaleString('en-IN')} ={' '}
-                    <strong>₹{audit.midMonthRevisionInfo.proratedMonthlyFloor.toLocaleString('en-IN')}/mo</strong>
-                  </div>
-                )}
-
-                {audit.isOnProbation && (
-                  <p className="text-[11px] font-semibold text-rose-900 mt-1.5">
-                    Probation Notice: Employee is on probation — minimum wage applies without exemption.
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {onMatchMinimumWage && (
-              <button
-                type="button"
-                onClick={onMatchMinimumWage}
-                className="px-3.5 py-2 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold shrink-0 cursor-pointer transition-all"
-              >
-                Raise Basic to ₹{audit.statutoryMinimumWageMonthly.toLocaleString('en-IN')}
-              </button>
-            )}
-          </div>
-        </div>
+        <MinimumWageOverrideBanner
+          salaryMonthlyEquivalent={audit.minimumWageComparableMonthly ?? audit.totalRemuneration}
+          state={audit.state}
+          wageZone={audit.wageZone}
+          skillLabel={audit.skillCategory.replace('_', '-')}
+          scheduledEmployment={audit.scheduledEmployment}
+          statutoryMinimumWageMonthly={audit.statutoryMinimumWageMonthly}
+          statutoryMinimumWageDaily={audit.statutoryMinimumWageDaily}
+          notificationDate={audit.minimumWageNotificationDate}
+          notificationRef={audit.minimumWageNotificationRef}
+          wageType={audit.wageType}
+          dailyRateEntered={audit.dailyRateEntered}
+          dailyMultiplier={audit.dailyMultiplier || 26}
+          isOnProbation={audit.isOnProbation}
+          midMonthRevisionInfo={audit.midMonthRevisionInfo}
+          overrideChecked={minimumWageOverrideChecked}
+          onOverrideCheckedChange={onMinimumWageOverrideChange || (() => {})}
+          overrideReason={minimumWageOverrideReason}
+          onOverrideReasonChange={onMinimumWageOverrideReasonChange || (() => {})}
+          overrideCheckboxError={minimumWageOverrideCheckboxError}
+          overrideReasonError={minimumWageOverrideReasonError}
+          onMatchMinimumWage={onMatchMinimumWage}
+          matchButtonLabel={
+            audit.wageType === 'DAILY'
+              ? `Set to ₹${Math.ceil(audit.statutoryMinimumWageMonthly / (audit.dailyMultiplier || 26)).toLocaleString('en-IN')}/day`
+              : `Set to ₹${audit.statutoryMinimumWageMonthly.toLocaleString('en-IN')}/mo`
+          }
+          showOverrideControls={Boolean(onMinimumWageOverrideChange && onMinimumWageOverrideReasonChange)}
+        />
       ) : (
         <div className="bg-slate-50 border border-slate-200/80 rounded-2xl px-4 py-3 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">

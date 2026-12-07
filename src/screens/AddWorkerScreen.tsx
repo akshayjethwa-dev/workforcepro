@@ -24,6 +24,8 @@ import {
   getDefaultZoneForState,
   getStateMinimumWage,
   getZonesForState,
+  logMinimumWageComplianceOverride,
+  MINIMUM_WAGE_OVERRIDE_STATEMENT,
   ONE_NUMBER_MIN_WAGE_WARNING,
   PF_LIABILITY_SHIFT_STATEMENT,
   PF_STATUTORY_CEILING,
@@ -35,7 +37,10 @@ import {
   validateOneNumberSalaryOnServer,
   validateWorkerWageStructure,
 } from '../services/wageStructureValidationService';
-import { WageStructureValidatorCard } from '../components/WageStructureValidatorCard';
+import {
+  MinimumWageOverrideBanner,
+  WageStructureValidatorCard,
+} from '../components/WageStructureValidatorCard';
 import { KeyboardAwareFormContainer } from '../components/KeyboardAwareFormContainer';
 import { ModalDatePicker } from '../components/ModalDatePicker';
 import { InlineFieldError } from '../components/InlineFieldError';
@@ -158,6 +163,8 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
   const [useDailyBreakdown, setUseDailyBreakdown] = useState(false);
   const [customizeSalaryStructure, setCustomizeSalaryStructure] = useState(false);
   const [acknowledgedNonCompliant, setAcknowledgedNonCompliant] = useState(false);
+  const [minWageOverrideChecked, setMinWageOverrideChecked] = useState(false);
+  const [minWageOverrideReason, setMinWageOverrideReason] = useState('');
   const [showLocationOverrides, setShowLocationOverrides] = useState(false);
 
   useBackButton(() => {
@@ -269,6 +276,8 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
         setCustomizeSalaryStructure(shouldOpenCustomStructure);
         setFormData(hydrated);
         setAcknowledgedNonCompliant(Boolean(hydrated.wageConfig?.acknowledgedNonCompliant));
+        setMinWageOverrideChecked(Boolean(hydrated.wageConfig?.minimumWageOverride?.acknowledged));
+        setMinWageOverrideReason(hydrated.wageConfig?.minimumWageOverride?.reason || '');
         if (hydrated.wageConfig?.dailyBreakdown && (
           (hydrated.wageConfig.dailyBreakdown.basic || 0) +
           (hydrated.wageConfig.dailyBreakdown.hra || 0) +
@@ -643,9 +652,14 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
     Math.round(customPfQualifyingWage * 0.005) +
     Math.round(customPfQualifyingWage * 0.005);
 
-  const isBelowMinWageBlocked = isMonthlyWageType
+  const isBelowMinWage = isMonthlyWageType
     ? oneNumberCalc.isBelowMinimumWage
     : liveWageAudit.isMinimumWageViolation;
+
+  const isMinWageOverrideComplete =
+    minWageOverrideChecked && minWageOverrideReason.trim().length > 0;
+
+  const isBelowMinWageBlocked = isBelowMinWage && !isMinWageOverrideComplete;
 
   const isFiftyPercentBreached =
     isCustomMonthlyMode &&
@@ -688,16 +702,31 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
       if (formData.wageConfig?.type === 'MONTHLY') {
         if (!formData.wageConfig?.amount || formData.wageConfig.amount <= 0) {
           errors.monthlySalary = 'Please enter the Monthly Salary (₹).';
-        } else if (oneNumberCalc.isBelowMinimumWage) {
-          errors.monthlySalary = ONE_NUMBER_MIN_WAGE_WARNING;
-        } else if (needsPfLiabilityAck) {
-          errors.pfLiabilityAck = `Please check "${PF_LIABILITY_SHIFT_STATEMENT}" before saving.`;
+        } else {
+          if (oneNumberCalc.isBelowMinimumWage) {
+            if (!minWageOverrideChecked) {
+              errors.minWageOverrideAck = `Please check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" to proceed.`;
+            }
+            if (!minWageOverrideReason.trim()) {
+              errors.minWageOverrideReason =
+                'Reason for Override is required (e.g., "Trainee stipend", "Apprentice").';
+            }
+          }
+          if (needsPfLiabilityAck) {
+            errors.pfLiabilityAck = `Please check "${PF_LIABILITY_SHIFT_STATEMENT}" before saving.`;
+          }
         }
       } else {
         if (!formData.wageConfig?.amount || formData.wageConfig.amount <= 0) {
           errors.wageAmount = 'Daily Rate Amount is required and must be greater than ₹0.';
         } else if (liveWageAudit.isMinimumWageViolation) {
-          errors.wageAmount = ONE_NUMBER_MIN_WAGE_WARNING;
+          if (!minWageOverrideChecked) {
+            errors.minWageOverrideAck = `Please check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" to proceed.`;
+          }
+          if (!minWageOverrideReason.trim()) {
+            errors.minWageOverrideReason =
+              'Reason for Override is required (e.g., "Trainee stipend", "Apprentice").';
+          }
         }
       }
       if (
@@ -823,8 +852,17 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
           }
         );
 
-        if (serverValidated.isBelowMinimumWage) {
-          toast.error(ONE_NUMBER_MIN_WAGE_WARNING);
+        if (serverValidated.isBelowMinimumWage && (!minWageOverrideChecked || !minWageOverrideReason.trim())) {
+          setFieldErrors(prev => ({
+            ...prev,
+            ...(minWageOverrideChecked ? {} : { minWageOverrideAck: `Please check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" to proceed.` }),
+            ...(minWageOverrideReason.trim() ? {} : { minWageOverrideReason: 'Reason for Override is required (e.g., "Trainee stipend", "Apprentice").' }),
+          }));
+          toast.error(
+            !minWageOverrideChecked
+              ? `Please confirm "${MINIMUM_WAGE_OVERRIDE_STATEMENT}"`
+              : 'Please enter a Reason for Override before saving.'
+          );
           setSaving(false);
           return;
         }
@@ -921,8 +959,17 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
         { ignoreRevisionCutoff: true, orgSettings: settings || undefined }
       );
 
-      if (finalAudit.isMinimumWageViolation) {
-        toast.error(ONE_NUMBER_MIN_WAGE_WARNING);
+      if (finalAudit.isMinimumWageViolation && (!minWageOverrideChecked || !minWageOverrideReason.trim())) {
+        setFieldErrors(prev => ({
+          ...prev,
+          ...(minWageOverrideChecked ? {} : { minWageOverrideAck: `Please check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" to proceed.` }),
+          ...(minWageOverrideReason.trim() ? {} : { minWageOverrideReason: 'Reason for Override is required (e.g., "Trainee stipend", "Apprentice").' }),
+        }));
+        toast.error(
+          !minWageOverrideChecked
+            ? `Please confirm "${MINIMUM_WAGE_OVERRIDE_STATEMENT}"`
+            : 'Please enter a Reason for Override before saving.'
+        );
         setSaving(false);
         return;
       }
@@ -948,6 +995,17 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
           : formData.dateOfExit || undefined;
 
       const hasLiabilityOverride = Boolean(finalAudit.isFiftyPercentNonCompliant && acknowledgedNonCompliant);
+      const hasMinWageOverride = Boolean(
+        finalAudit.isMinimumWageViolation &&
+          minWageOverrideChecked &&
+          minWageOverrideReason.trim().length > 0
+      );
+      const dailyMultValue: 26 | 30 = (resolvedWageConfig?.dailyMultiplier || 26) === 30 ? 30 : 26;
+      const resolvedWageAuditSummary = {
+        ...finalAudit,
+        isMinimumWageOverridden: hasMinWageOverride,
+        minimumWageOverrideReason: hasMinWageOverride ? minWageOverrideReason.trim() : undefined,
+      };
 
       const workerData: any = {
         ...formData,
@@ -977,11 +1035,11 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
           ...(resolvedWageConfig || {}),
           type: isMonthlyWage ? 'MONTHLY' : 'DAILY',
           amount: finalWageAmount,
-          ...(!isMonthlyWage ? { dailyMultiplier: resolvedWageConfig?.dailyMultiplier || 26 } : {}),
+          ...(!isMonthlyWage ? { dailyMultiplier: dailyMultValue } : {}),
           workingDaysPerMonth: !isMonthlyWage ? (resolvedWageConfig?.dailyMultiplier || resolvedWageConfig?.workingDaysPerMonth || 26) : (resolvedWageConfig?.workingDaysPerMonth || 26),
           complianceStatus: finalAudit.status,
           complianceFlags: finalAudit.complianceFlags,
-          wageAuditSummary: finalAudit,
+          wageAuditSummary: resolvedWageAuditSummary,
           acknowledgedNonCompliant: hasLiabilityOverride,
           ...(hasLiabilityOverride
             ? {
@@ -990,8 +1048,36 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
                 pfComplianceLiabilityStatement: PF_LIABILITY_SHIFT_STATEMENT,
               }
             : {}),
+          ...(hasMinWageOverride
+            ? {
+                minimumWageOverride: {
+                  acknowledged: true,
+                  acknowledgementStatement: MINIMUM_WAGE_OVERRIDE_STATEMENT,
+                  reason: minWageOverrideReason.trim(),
+                  overriddenBy: profile.uid || profile.email || 'admin',
+                  overriddenByName: profile.name || profile.email || 'Admin',
+                  overriddenAt: new Date().toISOString(),
+                  enteredMonthlyEquivalent:
+                    finalAudit.minimumWageComparableMonthly ?? finalAudit.totalRemuneration,
+                  ...(!isMonthlyWage
+                    ? {
+                        enteredDailyRate: finalAudit.dailyRateEntered ?? finalWageAmount,
+                        dailyMultiplier: dailyMultValue,
+                      }
+                    : {}),
+                  state: finalAudit.state,
+                  statutoryMinimumWageMonthly: finalAudit.statutoryMinimumWageMonthly,
+                  pfEsiImpactAcknowledged: true,
+                },
+              }
+            : {}),
         }
       };
+
+      // Clear stale minimumWageOverride if salary now meets minimum wage
+      if (!hasMinWageOverride && workerData.wageConfig?.minimumWageOverride) {
+        delete workerData.wageConfig.minimumWageOverride;
+      }
 
       if (isEditing && initialData?.wageConfig && formData.salaryRevisionDate) {
         const structureChanged =
@@ -1015,7 +1101,15 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
           delete workerData[key];
         }
       });
+      if (workerData.wageConfig) {
+        Object.keys(workerData.wageConfig).forEach(key => {
+          if (workerData.wageConfig[key] === undefined) {
+            delete workerData.wageConfig[key];
+          }
+        });
+      }
       
+      let savedWorkerId: string | undefined = initialData?.id;
       if (isEditing && initialData?.id) {
           await dbService.updateWorker(initialData.id, workerData);
           const wasNotSeparated =
@@ -1036,11 +1130,24 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
               `${formData.name} marked ${nextStatus}. Draft FnF Statement generated with 2-working-day Sec 17(2) deadline.`
             );
           } else {
-            toast.success(`Updated ${formData.name}'s profile`);
+            toast.success(
+              hasMinWageOverride
+                ? `Updated ${formData.name}'s profile (Minimum Wage Compliance Override logged)`
+                : `Updated ${formData.name}'s profile`
+            );
           }
       } else {
-          await dbService.addWorker(workerData);
-          toast.success(`Registered ${formData.name} successfully`);
+          const addedResult: any = await dbService.addWorker(workerData);
+          if (typeof addedResult === 'string') {
+            savedWorkerId = addedResult;
+          } else if (addedResult?.id) {
+            savedWorkerId = addedResult.id;
+          }
+          toast.success(
+            hasMinWageOverride
+              ? `Registered ${formData.name} with Minimum Wage Compliance Override logged`
+              : `Registered ${formData.name} successfully`
+          );
           await dbService.addNotification({
               tenantId: profile.tenantId,
               title: 'New Worker Registered',
@@ -1049,6 +1156,27 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
               createdAt: new Date().toISOString(),
               read: false
           });
+      }
+
+      if (hasMinWageOverride) {
+        await logMinimumWageComplianceOverride({
+          tenantId: profile.tenantId,
+          userId: profile.uid || 'admin',
+          userEmail: profile.email || 'admin@factory.in',
+          userRole: profile.role || 'FACTORY_OWNER',
+          workerId: savedWorkerId,
+          workerName: formData.name,
+          wageType: isMonthlyWage ? 'MONTHLY' : 'DAILY',
+          enteredAmount: finalWageAmount,
+          monthlyEquivalent:
+            finalAudit.minimumWageComparableMonthly ?? finalAudit.totalRemuneration,
+          dailyMultiplier: !isMonthlyWage ? dailyMultValue : undefined,
+          state: finalAudit.state,
+          wageZone: finalAudit.wageZone,
+          statutoryMinimumWageMonthly: finalAudit.statutoryMinimumWageMonthly,
+          overrideReason: minWageOverrideReason.trim(),
+          source: isEditing ? 'EDIT_WORKER' : 'ADD_WORKER',
+        });
       }
       onSuccess();
     } catch (e: any) {
@@ -1877,33 +2005,45 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
                     )}
                   </div>
 
-                  {/* BELOW MINIMUM WAGE BLOCKING RED WARNING */}
-                  {oneNumberCalc.isBelowMinimumWage ? (
-                    <div
-                      id="worker-min-wage-warning"
-                      role="alert"
-                      className="mt-3.5 p-4 rounded-xl bg-rose-50 border border-rose-300 flex items-start justify-between gap-3 flex-wrap"
-                    >
-                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                        <AlertTriangle size={18} className="text-rose-600 shrink-0 mt-0.5" />
-                        <div className="min-w-0">
-                          <p className="text-sm font-bold text-rose-800">
-                            {ONE_NUMBER_MIN_WAGE_WARNING}
-                          </p>
-                          <p className="text-xs text-rose-700 mt-1 font-mono tabular-nums">
-                            {oneNumberCalc.state} ({oneNumberCalc.wageZone} · {SKILL_LEVEL_LABELS[oneNumberCalc.skillCategory]}) floor is ₹{oneNumberCalc.stateMinimumWageMonthly.toLocaleString('en-IN')}/mo · Shortfall: ₹{oneNumberCalc.minimumWageShortfall.toLocaleString('en-IN')}
-                          </p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleOneNumberSalaryChange(String(oneNumberCalc.stateMinimumWageMonthly))}
-                        className="px-3 py-2 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold shrink-0 cursor-pointer transition-colors"
-                      >
-                        Set to ₹{oneNumberCalc.stateMinimumWageMonthly.toLocaleString('en-IN')}
-                      </button>
+                  {/* BELOW MINIMUM WAGE SOFT WARNING YELLOW BANNER (OVERRIDE ALLOWED) */}
+                  {oneNumberCalc.isBelowMinimumWage && (
+                    <div className="mt-3.5">
+                      <MinimumWageOverrideBanner
+                        id="worker-min-wage-warning"
+                        salaryMonthlyEquivalent={oneNumberCalc.monthlySalary}
+                        state={oneNumberCalc.state}
+                        wageZone={oneNumberCalc.wageZone}
+                        skillLabel={SKILL_LEVEL_LABELS[oneNumberCalc.skillCategory]}
+                        scheduledEmployment={oneNumberCalc.scheduledEmployment}
+                        statutoryMinimumWageMonthly={oneNumberCalc.stateMinimumWageMonthly}
+                        statutoryMinimumWageDaily={oneNumberCalc.stateMinimumWageDaily}
+                        notificationDate={oneNumberCalc.notificationDate}
+                        wageType="MONTHLY"
+                        isOnProbation={Boolean(formData.isOnProbation)}
+                        overrideChecked={minWageOverrideChecked}
+                        onOverrideCheckedChange={(checked) => {
+                          setMinWageOverrideChecked(checked);
+                          clearFieldError('minWageOverrideAck');
+                        }}
+                        overrideReason={minWageOverrideReason}
+                        onOverrideReasonChange={(reason) => {
+                          setMinWageOverrideReason(reason);
+                          clearFieldError('minWageOverrideReason');
+                        }}
+                        overrideCheckboxError={fieldErrors.minWageOverrideAck}
+                        overrideReasonError={fieldErrors.minWageOverrideReason}
+                        onMatchMinimumWage={() => {
+                          handleOneNumberSalaryChange(String(oneNumberCalc.stateMinimumWageMonthly));
+                          setMinWageOverrideChecked(false);
+                          setMinWageOverrideReason('');
+                          clearFieldError('minWageOverrideAck');
+                          clearFieldError('minWageOverrideReason');
+                        }}
+                      />
                     </div>
-                  ) : isFiftyPercentBreached ? (
+                  )}
+
+                  {isFiftyPercentBreached ? (
                     <div className="mt-3.5 space-y-3">
                       {/* 50% BASIC RULE BREACH WARNING */}
                       <div
@@ -1999,7 +2139,7 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
                         </div>
                       )}
                     </div>
-                  ) : oneNumberCalc.monthlySalary > 0 ? (
+                  ) : oneNumberCalc.monthlySalary > 0 && !oneNumberCalc.isBelowMinimumWage ? (
                     <div className="mt-3.5 space-y-2.5">
                       {/* GREEN LABOUR CODE 50% BASIC RULE COMPLIANCE CHECKMARK */}
                       <div
@@ -2390,6 +2530,18 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
                     audit={liveWageAudit}
                     acknowledgedNonCompliant={acknowledgedNonCompliant}
                     onAcknowledgeChange={setAcknowledgedNonCompliant}
+                    minimumWageOverrideChecked={minWageOverrideChecked}
+                    onMinimumWageOverrideChange={(checked) => {
+                      setMinWageOverrideChecked(checked);
+                      clearFieldError('minWageOverrideAck');
+                    }}
+                    minimumWageOverrideReason={minWageOverrideReason}
+                    onMinimumWageOverrideReasonChange={(reason) => {
+                      setMinWageOverrideReason(reason);
+                      clearFieldError('minWageOverrideReason');
+                    }}
+                    minimumWageOverrideCheckboxError={fieldErrors.minWageOverrideAck}
+                    minimumWageOverrideReasonError={fieldErrors.minWageOverrideReason}
                     onAutoRebalance={() => {
                       const balanced = rebalanceWageConfigTo50Percent(
                         { ...formData, state: activeWorkerState },
@@ -2412,6 +2564,10 @@ export const AddWorkerScreen: React.FC<Props> = ({ onBack, onSuccess, initialDat
                           wageConfig: { ...prev.wageConfig!, amount: dailyMin }
                         }));
                       }
+                      setMinWageOverrideChecked(false);
+                      setMinWageOverrideReason('');
+                      clearFieldError('minWageOverrideAck');
+                      clearFieldError('minWageOverrideReason');
                       toast.success(`Updated Daily Rate to meet ${liveWageAudit.state} minimum wage floor.`);
                     }}
                     compact

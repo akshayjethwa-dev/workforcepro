@@ -24,7 +24,6 @@ import {
   getDocFromServer,
   getDocs,
   increment,
-  limit,
   query,
   setDoc,
   updateDoc,
@@ -1682,19 +1681,6 @@ const fetchTokenFromFirestoreByHash = async (
       return { status: 'FOUND', record: upsertStoredToken(hydrated), docId: snap.id };
     }
 
-    // Secondary lookup by tokenHash field in case document ID differs from tokenHash
-    const hashQuery = query(
-      collection(db, MAGIC_LINKS_COLLECTION),
-      where('tokenHash', '==', tokenHash),
-      limit(1)
-    );
-    const querySnap = await withFirestoreTimeout(getDocs(hashQuery), FIRESTORE_OP_TIMEOUT_MS);
-    if (!querySnap.empty) {
-      const matchedDoc = querySnap.docs[0];
-      const hydrated = fromFirestoreMagicLinkDoc(matchedDoc.id, matchedDoc.data(), rawToken);
-      return { status: 'FOUND', record: upsertStoredToken(hydrated), docId: matchedDoc.id };
-    }
-
     return { status: 'NOT_FOUND' };
   } catch (error) {
     // If server read failed/timed out, check Firestore's own local cache for an offline fallback hit
@@ -1713,7 +1699,11 @@ const fetchTokenFromFirestoreByHash = async (
       // Fall through to structured error reporting
     }
 
-    logMagicLinkFirestoreError(error, FirestoreOperationType.GET, docPath);
+    const code = String((error as any)?.code || '').toLowerCase();
+    if (code !== 'permission-denied') {
+      logMagicLinkFirestoreError(error, FirestoreOperationType.GET, docPath);
+    }
+
     if (isNetworkOrTimeoutError(error)) {
       return {
         status: 'TIMEOUT',
@@ -3618,6 +3608,7 @@ export const magicLinkService = {
       overrideCode: string;
     };
     attestationRetryCount?: number;
+    isAttestationOutage?: boolean;
   }): Promise<BoundDevicePunchResult> => {
     const serverNow = new Date();
     const serverTimestamp = serverNow.toISOString();
@@ -3758,6 +3749,8 @@ export const magicLinkService = {
       integrityVerdict: params.integrityVerdict,
       supervisorOverride: params.supervisorOverride,
       actionType: 'PUNCH',
+      punchType: params.punchType,
+      isNetworkOutage: Boolean(params.isAttestationOutage),
       retryCount: params.attestationRetryCount,
       orgSettings: await dbService.getOrgSettings(params.tenantId).catch(() => null)
     });
@@ -3998,6 +3991,9 @@ export const magicLinkService = {
       isSupervisorOverridden: attestationResult.isSupervisorOverridden,
       isEmulatorBlocked: attestationResult.verdict.isEmulator,
       isAttestationOutageBypass: attestationResult.isAttestationOutageBypass,
+      attestationFlag:
+        attestationResult.attestationFlag ||
+        (attestationResult.isAttestationOutageBypass ? 'ATTESTATION_OUTAGE' : 'ATTESTATION_VERIFIED'),
       isOlderDeviceFallback: attestationResult.isOlderDeviceFallback
     };
 
@@ -4078,7 +4074,9 @@ export const magicLinkService = {
         serverTimestamp,
         deviceTimestamp: params.deviceTimestamp,
         tokenRenewedUntil,
-        integrityVerdict: attestationResult.verdict
+        integrityVerdict: attestationResult.verdict,
+        attestationFlag: attestationResult.attestationFlag,
+        isAttestationOutageBypass: attestationResult.isAttestationOutageBypass
       };
 
       idempotencyCache[clientPunchId] = offlineResult;
@@ -4143,7 +4141,9 @@ export const magicLinkService = {
       serverTimestamp,
       deviceTimestamp: params.deviceTimestamp,
       tokenRenewedUntil,
-      integrityVerdict: attestationResult.verdict
+      integrityVerdict: attestationResult.verdict,
+      attestationFlag: attestationResult.attestationFlag,
+      isAttestationOutageBypass: attestationResult.isAttestationOutageBypass
     };
 
     // Cache idempotent response

@@ -43,6 +43,7 @@ import { LoneWorkerCheckInModal } from './LoneWorkerCheckInModal';
 import { PanicSosModal } from './PanicSosModal';
 import { SafetyCheckInRecord, PanicAlertRecord, DeviceIntegrityVerdict } from '../types/index';
 import { deviceAttestationService, AttestationSimulationMode } from '../services/deviceAttestationService';
+import { isDevToolsAccessible } from '../utils/featureAccess';
 import { DeviceIntegrityOverrideModal } from './DeviceIntegrityOverrideModal';
 
 interface Props {
@@ -1379,7 +1380,8 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
       attestationPlatform: attestation.platform,
       integrityVerdict: attestation.verdict as any,
       supervisorOverride: activeSupervisorOverride || undefined,
-      attestationRetryCount: attestation.retryCount
+      attestationRetryCount: attestation.retryCount,
+      isAttestationOutage: Boolean(attestation.isNetworkOutage)
     };
 
     try {
@@ -2388,8 +2390,8 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* TESTING & QA DIAGNOSTIC TOOLS ACCORDION (hidden inside worker portal) */}
-          {!embedded && (
+          {/* TESTING & QA DIAGNOSTIC TOOLS ACCORDION (hidden in production & inside worker portal) */}
+          {!embedded && isDevToolsAccessible() && (
           <div className="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50/70">
             <button
               type="button"
@@ -2534,7 +2536,7 @@ export const DeviceBoundPunchView: React.FC<Props> = ({
                         attestationSimMode === 'OUTAGE_503' ? 'bg-red-700 text-white' : 'bg-slate-200 text-slate-800 hover:bg-red-100'
                       }`}
                     >
-                      ⚡ Toggle Play Integrity Service Outage (HTTP 503 Fail-Closed)
+                      ⚡ Toggle Play Integrity Service Outage (Silent Fail-Open / ATTESTATION_OUTAGE)
                     </button>
                   </div>
                 </div>

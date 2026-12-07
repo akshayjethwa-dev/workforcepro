@@ -17,6 +17,8 @@ import { entitlementService } from "./entitlementService";
 import { employeeCapGuard, EmployeeCapExceededError } from "./employeeCapGuard";
 import {
   buildOneNumberWageConfig,
+  hasValidMinimumWageOverride,
+  MINIMUM_WAGE_OVERRIDE_STATEMENT,
   ONE_NUMBER_MIN_WAGE_WARNING,
   PF_LIABILITY_SHIFT_STATEMENT,
   PF_STATUTORY_CEILING,
@@ -1188,7 +1190,7 @@ export const dbService = {
     // Centralized server-side guard: enforce soft/hard employee caps
     await employeeCapGuard.assertCanAddWorker(worker.tenantId, worker, 1);
 
-    // Enforce One-Number Monthly Salary minimum wage guard & canonical 50/20/30 + ₹15,000 PF ceiling math
+    // Enforce One-Number Monthly Salary minimum wage override guard & canonical 50/20/30 + ₹15,000 PF ceiling math
     let preparedWorker: Omit<Worker, 'id'> = worker;
     if (worker.wageConfig?.type === 'MONTHLY' && worker.wageConfig?.salaryInputMode === 'ONE_NUMBER') {
       const { wageConfig, calculation } = buildOneNumberWageConfig(
@@ -1202,8 +1204,10 @@ export const dbService = {
           branchId: worker.branchId,
         }
       );
-      if (calculation.isBelowMinimumWage) {
-        throw new Error(ONE_NUMBER_MIN_WAGE_WARNING);
+      if (calculation.isBelowMinimumWage && !hasValidMinimumWageOverride(worker.wageConfig)) {
+        throw new Error(
+          `${calculation.softWarning || ONE_NUMBER_MIN_WAGE_WARNING} Check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" and enter a reason to proceed.`
+        );
       }
       preparedWorker = {
         ...worker,
@@ -1211,12 +1215,17 @@ export const dbService = {
         wageConfig: {
           ...worker.wageConfig,
           ...wageConfig,
+          ...(worker.wageConfig.minimumWageOverride
+            ? { minimumWageOverride: worker.wageConfig.minimumWageOverride }
+            : {}),
         },
       };
     } else if (worker.wageConfig?.type === 'MONTHLY' && worker.wageConfig?.salaryInputMode === 'CUSTOM_BREAKDOWN') {
       const audit = validateWorkerWageStructure(worker, { ignoreRevisionCutoff: true });
-      if (audit.isMinimumWageViolation) {
-        throw new Error(ONE_NUMBER_MIN_WAGE_WARNING);
+      if (audit.isMinimumWageViolation && !hasValidMinimumWageOverride(worker.wageConfig)) {
+        throw new Error(
+          `${audit.softWarning || ONE_NUMBER_MIN_WAGE_WARNING} Check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" and enter a reason to proceed.`
+        );
       }
       if (audit.isFiftyPercentNonCompliant && !worker.wageConfig.acknowledgedNonCompliant) {
         throw new Error(`Please confirm "${PF_LIABILITY_SHIFT_STATEMENT}" before saving.`);
@@ -1236,6 +1245,13 @@ export const dbService = {
           complianceFlags: audit.complianceFlags,
         },
       };
+    } else if (worker.wageConfig?.type === 'DAILY') {
+      const audit = validateWorkerWageStructure(worker, { ignoreRevisionCutoff: true });
+      if (audit.isMinimumWageViolation && !hasValidMinimumWageOverride(worker.wageConfig)) {
+        throw new Error(
+          `${audit.softWarning || ONE_NUMBER_MIN_WAGE_WARNING} Check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" and enter a reason to proceed.`
+        );
+      }
     }
 
     if (preparedWorker.tenantId === 'demo-tenant-id') {
@@ -2132,8 +2148,10 @@ export const dbService = {
           branchId: data.branchId,
         }
       );
-      if (calculation.isBelowMinimumWage) {
-        throw new Error(ONE_NUMBER_MIN_WAGE_WARNING);
+      if (calculation.isBelowMinimumWage && !hasValidMinimumWageOverride(data.wageConfig)) {
+        throw new Error(
+          `${calculation.softWarning || ONE_NUMBER_MIN_WAGE_WARNING} Check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" and enter a reason to proceed.`
+        );
       }
       preparedData = {
         ...data,
@@ -2141,12 +2159,17 @@ export const dbService = {
         wageConfig: {
           ...data.wageConfig,
           ...wageConfig,
+          ...(data.wageConfig.minimumWageOverride
+            ? { minimumWageOverride: data.wageConfig.minimumWageOverride }
+            : {}),
         },
       };
     } else if (data.wageConfig?.type === 'MONTHLY' && data.wageConfig?.salaryInputMode === 'CUSTOM_BREAKDOWN') {
       const audit = validateWorkerWageStructure(data, { ignoreRevisionCutoff: true });
-      if (audit.isMinimumWageViolation) {
-        throw new Error(ONE_NUMBER_MIN_WAGE_WARNING);
+      if (audit.isMinimumWageViolation && !hasValidMinimumWageOverride(data.wageConfig)) {
+        throw new Error(
+          `${audit.softWarning || ONE_NUMBER_MIN_WAGE_WARNING} Check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" and enter a reason to proceed.`
+        );
       }
       if (audit.isFiftyPercentNonCompliant && !data.wageConfig.acknowledgedNonCompliant) {
         throw new Error(`Please confirm "${PF_LIABILITY_SHIFT_STATEMENT}" before saving.`);
@@ -2166,6 +2189,13 @@ export const dbService = {
           complianceFlags: audit.complianceFlags,
         },
       };
+    } else if (data.wageConfig?.type === 'DAILY') {
+      const audit = validateWorkerWageStructure(data, { ignoreRevisionCutoff: true });
+      if (audit.isMinimumWageViolation && !hasValidMinimumWageOverride(data.wageConfig)) {
+        throw new Error(
+          `${audit.softWarning || ONE_NUMBER_MIN_WAGE_WARNING} Check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" and enter a reason to proceed.`
+        );
+      }
     }
 
     if (workerId.startsWith('worker-')) {

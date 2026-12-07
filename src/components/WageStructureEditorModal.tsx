@@ -21,6 +21,8 @@ import {
   getDefaultZoneForState,
   getStateMinimumWage,
   getZonesForState,
+  logMinimumWageComplianceOverride,
+  MINIMUM_WAGE_OVERRIDE_STATEMENT,
   rebalanceWageConfigTo50Percent,
   resolveWorkerWorkLocation,
   SCHEDULED_EMPLOYMENT_CATEGORIES,
@@ -31,6 +33,7 @@ import { WageStructureValidatorCard } from './WageStructureValidatorCard';
 import { KeyboardAwareFormContainer } from './KeyboardAwareFormContainer';
 import { ModalDatePicker } from './ModalDatePicker';
 import { dbService } from '../services/db';
+import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 
 interface Props {
@@ -48,6 +51,7 @@ export const WageStructureEditorModal: React.FC<Props> = ({
   onClose,
   onSaved,
 }) => {
+  const { profile } = useAuth();
   const { toast } = useToast();
   const [saving, setSaving] = useState(false);
 
@@ -60,6 +64,9 @@ export const WageStructureEditorModal: React.FC<Props> = ({
   const [isOnProbation, setIsOnProbation] = useState<boolean>(false);
   const [revisionDate, setRevisionDate] = useState<string>('');
   const [acknowledgedNonCompliant, setAcknowledgedNonCompliant] = useState<boolean>(false);
+  const [minWageOverrideChecked, setMinWageOverrideChecked] = useState<boolean>(false);
+  const [minWageOverrideReason, setMinWageOverrideReason] = useState<string>('');
+  const [minWageOverrideError, setMinWageOverrideError] = useState<{ checkbox?: string; reason?: string }>({});
 
   // Component inputs (monthly for MONTHLY, daily rate per day for DAILY)
   const [basic, setBasic] = useState<number>(0);
@@ -93,6 +100,9 @@ export const WageStructureEditorModal: React.FC<Props> = ({
     setIsOnProbation(Boolean(worker.isOnProbation));
     setRevisionDate(worker.salaryRevisionDate || '');
     setAcknowledgedNonCompliant(Boolean(worker.wageConfig?.acknowledgedNonCompliant));
+    setMinWageOverrideChecked(Boolean(worker.wageConfig?.minimumWageOverride?.acknowledged));
+    setMinWageOverrideReason(worker.wageConfig?.minimumWageOverride?.reason || '');
+    setMinWageOverrideError({});
 
     if (isDaily) {
       setBasic(Math.round((initialAudit.basicPay / mult) * 100) / 100);
@@ -266,16 +276,62 @@ export const WageStructureEditorModal: React.FC<Props> = ({
   };
 
   const handleSave = async () => {
+    if (liveAudit.isMinimumWageViolation) {
+      const nextErr: { checkbox?: string; reason?: string } = {};
+      if (!minWageOverrideChecked) {
+        nextErr.checkbox = `Please check "${MINIMUM_WAGE_OVERRIDE_STATEMENT}" to proceed.`;
+      }
+      if (!minWageOverrideReason.trim()) {
+        nextErr.reason = 'Reason for Override is required (e.g., "Trainee stipend", "Apprentice").';
+      }
+      if (nextErr.checkbox || nextErr.reason) {
+        setMinWageOverrideError(nextErr);
+        toast.error(nextErr.checkbox || nextErr.reason || 'Please confirm minimum wage override.');
+        return;
+      }
+    }
+
     setSaving(true);
     try {
+      const hasMinWageOverride = Boolean(
+        liveAudit.isMinimumWageViolation &&
+          minWageOverrideChecked &&
+          minWageOverrideReason.trim().length > 0
+      );
+
       const finalConfig: WageConfig = {
         ...draftWageConfig,
         complianceStatus: liveAudit.status,
         complianceFlags: liveAudit.complianceFlags,
-        wageAuditSummary: liveAudit,
+        wageAuditSummary: {
+          ...liveAudit,
+          isMinimumWageOverridden: hasMinWageOverride,
+          minimumWageOverrideReason: hasMinWageOverride ? minWageOverrideReason.trim() : undefined,
+        },
         acknowledgedNonCompliant: liveAudit.isFiftyPercentNonCompliant
           ? acknowledgedNonCompliant || true
           : false,
+        minimumWageOverride: hasMinWageOverride
+          ? {
+              acknowledged: true,
+              acknowledgementStatement: MINIMUM_WAGE_OVERRIDE_STATEMENT,
+              reason: minWageOverrideReason.trim(),
+              overriddenBy: profile?.uid || profile?.email || 'admin',
+              overriddenByName: profile?.name || profile?.email || 'Admin',
+              overriddenAt: new Date().toISOString(),
+              enteredMonthlyEquivalent:
+                liveAudit.minimumWageComparableMonthly ?? liveAudit.totalRemuneration,
+              ...(wageType === 'DAILY'
+                ? {
+                    enteredDailyRate: liveAudit.dailyRateEntered,
+                    dailyMultiplier,
+                  }
+                : {}),
+              state: liveAudit.state,
+              statutoryMinimumWageMonthly: liveAudit.statutoryMinimumWageMonthly,
+              pfEsiImpactAcknowledged: true,
+            }
+          : undefined,
       };
 
       const isAmountChanged =
@@ -313,9 +369,33 @@ export const WageStructureEditorModal: React.FC<Props> = ({
       });
 
       await dbService.updateWorker(worker.id, updatePayload);
+
+      if (hasMinWageOverride) {
+        await logMinimumWageComplianceOverride({
+          tenantId: worker.tenantId || profile?.tenantId || 'default',
+          userId: profile?.uid || 'admin',
+          userEmail: profile?.email || 'admin@factory.in',
+          userRole: profile?.role || 'FACTORY_OWNER',
+          workerId: worker.id,
+          workerName: worker.name,
+          wageType: finalConfig.type,
+          enteredAmount: finalConfig.amount,
+          monthlyEquivalent:
+            liveAudit.minimumWageComparableMonthly ?? liveAudit.totalRemuneration,
+          dailyMultiplier: finalConfig.type === 'DAILY' ? dailyMultiplier : undefined,
+          state: liveAudit.state,
+          wageZone: liveAudit.wageZone,
+          statutoryMinimumWageMonthly: liveAudit.statutoryMinimumWageMonthly,
+          overrideReason: minWageOverrideReason.trim(),
+          source: 'WAGE_EDITOR_MODAL',
+        });
+      }
+
       const merged: Worker = { ...worker, ...updatePayload };
       toast.success(
-        liveAudit.isFiftyPercentNonCompliant
+        hasMinWageOverride
+          ? `Saved ${worker.name}'s salary with logged Minimum Wage Compliance Override`
+          : liveAudit.isFiftyPercentNonCompliant
           ? `Saved ${worker.name}'s structure as NON_COMPLIANT (flagged in payroll)`
           : `Updated ${worker.name}'s compliant wage structure`
       );
@@ -371,16 +451,25 @@ export const WageStructureEditorModal: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={handleSave}
-                disabled={saving || liveAudit.totalRemuneration <= 0}
-                className={`px-5 py-2.5 min-h-[2.75rem] rounded-xl text-white text-xs font-bold flex items-center gap-2 shadow-xs transition-all cursor-pointer disabled:opacity-50 ${
-                  liveAudit.isFiftyPercentNonCompliant
+                disabled={
+                  saving ||
+                  liveAudit.totalRemuneration <= 0 ||
+                  (liveAudit.isMinimumWageViolation &&
+                    (!minWageOverrideChecked || !minWageOverrideReason.trim()))
+                }
+                className={`px-5 py-2.5 min-h-[2.75rem] rounded-xl text-white text-xs font-bold flex items-center gap-2 shadow-xs transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                  liveAudit.isMinimumWageViolation
+                    ? 'bg-amber-700 hover:bg-amber-800'
+                    : liveAudit.isFiftyPercentNonCompliant
                     ? 'bg-rose-600 hover:bg-rose-700'
                     : 'bg-blue-600 hover:bg-blue-700'
                 }`}
               >
                 {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
                 <span>
-                  {liveAudit.isFiftyPercentNonCompliant
+                  {liveAudit.isMinimumWageViolation
+                    ? 'Save with Compliance Override'
+                    : liveAudit.isFiftyPercentNonCompliant
                     ? 'Save as NON_COMPLIANT'
                     : 'Save Compliant Structure'}
                 </span>
@@ -737,6 +826,18 @@ export const WageStructureEditorModal: React.FC<Props> = ({
             audit={liveAudit}
             acknowledgedNonCompliant={acknowledgedNonCompliant}
             onAcknowledgeChange={setAcknowledgedNonCompliant}
+            minimumWageOverrideChecked={minWageOverrideChecked}
+            onMinimumWageOverrideChange={(checked) => {
+              setMinWageOverrideChecked(checked);
+              setMinWageOverrideError((prev) => ({ ...prev, checkbox: undefined }));
+            }}
+            minimumWageOverrideReason={minWageOverrideReason}
+            onMinimumWageOverrideReasonChange={(reason) => {
+              setMinWageOverrideReason(reason);
+              setMinWageOverrideError((prev) => ({ ...prev, reason: undefined }));
+            }}
+            minimumWageOverrideCheckboxError={minWageOverrideError.checkbox}
+            minimumWageOverrideReasonError={minWageOverrideError.reason}
             onAutoRebalance={handleAutoRebalance}
             onMatchMinimumWage={handleMatchMinimumWage}
           />

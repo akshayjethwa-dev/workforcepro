@@ -1,15 +1,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Calendar, Search, ArrowRight, Clock, AlertCircle, Edit, X, PlusCircle, ChevronDown, ChevronUp, IndianRupee, MapPin, Umbrella, Loader2, Lock } from 'lucide-react';
+import { Calendar, Search, ArrowRight, Clock, AlertCircle, Pencil, X, PlusCircle, ChevronDown, ChevronUp, IndianRupee, MapPin, Umbrella, Loader2, Lock } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import { dbService } from '../services/db';
 import { wageService } from '../services/wageService';
 import { attendanceLogic } from '../services/attendanceLogic';
-import { Worker, AttendanceRecord, Punch, OrgSettings, Advance } from '../types/index';
+import { Worker, AttendanceRecord, OrgSettings, Advance } from '../types/index';
 import { WorkerEwaModal } from '../components/WorkerEwaModal';
+import { ManualPunchCorrectionModal } from '../components/ManualPunchCorrectionModal';
 
 export const WorkerHistoryScreen: React.FC = () => {
-  const { profile, limits } = useAuth();
+  const { profile, limits, branchScope } = useAuth();
   const { toast } = useToast();
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [selectedWorkerId, setSelectedWorkerId] = useState<string>('');
@@ -23,10 +24,11 @@ export const WorkerHistoryScreen: React.FC = () => {
   // Expanded View State for Punches
   const [expandedLogs, setExpandedLogs] = useState<Set<string>>(new Set());
 
-  // Regulation Modal State
-  const [editingRecord, setEditingRecord] = useState<AttendanceRecord | null>(null);
-  const [regulateType, setRegulateType] = useState<'IN' | 'OUT'>('IN');
-  const [regulateTime, setRegulateTime] = useState<string>('09:00');
+  // Manual Punch Correction Modal State (P0 + E25 Audit)
+  const [correctionTarget, setCorrectionTarget] = useState<{
+    date: string;
+    record: AttendanceRecord | null;
+  } | null>(null);
   const [savingRegulation, setSavingRegulation] = useState(false);
 
   // Leave Manager Modal State
@@ -38,26 +40,48 @@ export const WorkerHistoryScreen: React.FC = () => {
     reason: ''
   });
 
-  // 1. Load Workers & Settings on Mount
+  // 1. Load Workers & Settings on Mount (respecting manager branch scope)
   useEffect(() => {
     const tenantId = profile?.tenantId;
     if (tenantId) {
+      const branchOpt =
+        branchScope.isBranchScoped && branchScope.primaryBranchId
+          ? { branchId: branchScope.primaryBranchId }
+          : undefined;
       Promise.all([
-         dbService.getWorkers(tenantId),
+         dbService.getWorkers(tenantId, branchOpt),
          dbService.getOrgSettings(tenantId)
       ]).then(([workersData, settingsData]) => {
          setWorkers(workersData);
          setSettings(settingsData);
+         if (workersData.length > 0) {
+           setSelectedWorkerId((prev) => {
+             if (prev && workersData.some((w) => w.id === prev)) return prev;
+             if (profile.role === 'WORKER') {
+               const selfMatch = workersData.find(
+                 (w) =>
+                   w.id === profile.uid ||
+                   (profile.name && w.name.toLowerCase() === profile.name.toLowerCase())
+               );
+               if (selfMatch) return selfMatch.id;
+             }
+             return workersData[0].id;
+           });
+         }
          setLoading(false);
       });
     }
-  }, [profile]);
+  }, [profile, branchScope.isBranchScoped, branchScope.primaryBranchId]);
 
   // 2. Load Attendance & Advances when Worker or Month changes
   useEffect(() => {
     const tenantId = profile?.tenantId;
     if (tenantId && selectedWorkerId) {
-      dbService.getAttendanceHistory(tenantId).then(allRecords => {
+      const branchOpt =
+        branchScope.isBranchScoped && branchScope.primaryBranchId
+          ? { branchId: branchScope.primaryBranchId }
+          : undefined;
+      dbService.getAttendanceHistory(tenantId, branchOpt).then(allRecords => {
         const filtered = allRecords.filter(r => 
           r.workerId === selectedWorkerId && 
           r.date.startsWith(selectedMonth)
@@ -226,91 +250,13 @@ export const WorkerHistoryScreen: React.FC = () => {
     }
   };
 
-  // 5. Handle Regulating a Missed Punch
-  const handleSaveRegulation = async () => {
-    const tenantId = profile?.tenantId;
-    if (!editingRecord || !tenantId || !selectedWorker) return;
-    setSavingRegulation(true);
-
-    try {
-      const [year, month, day] = editingRecord.date.split('-').map(Number);
-      const [hour, min] = regulateTime.split(':').map(Number);
-      const localDate = new Date(year, month - 1, day, hour, min);
-      
-      const newPunch: Punch = { timestamp: localDate.toISOString(), type: regulateType, device: 'MANUAL_OVERRIDE_BY_ADMIN' };
-
-      let updatedTimeline = [...(editingRecord.timeline || [])];
-      
-      if (regulateType === 'IN') {
-          const firstInIdx = updatedTimeline.findIndex(p => p.type === 'IN');
-          if (firstInIdx >= 0) updatedTimeline[firstInIdx] = newPunch;
-          else updatedTimeline.push(newPunch);
-      } else {
-          const reverseOutIdx = [...updatedTimeline].reverse().findIndex(p => p.type === 'OUT');
-          if (reverseOutIdx >= 0) {
-              const lastOutIdx = updatedTimeline.length - 1 - reverseOutIdx;
-              updatedTimeline[lastOutIdx] = newPunch;
-          } else updatedTimeline.push(newPunch);
-      }
-
-      updatedTimeline.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-
-      const shift = settings.shifts.find(s => s.id === selectedWorker.shiftId) || settings.shifts[0];
-      const lateCount = await dbService.getMonthlyLateCount(tenantId, selectedWorker.id);
-
-      const draftRecord: AttendanceRecord = { ...editingRecord, timeline: updatedTimeline, status: 'ABSENT' }; 
-
-      const finalRecord = attendanceLogic.processDailyStatus(
-          draftRecord, shift, lateCount, settings.enableBreakTracking, selectedWorker, settings
-      );
-
-      await dbService.markAttendanceOnline(finalRecord);
-
-      setAttendanceHistory(prev => {
-         const exists = prev.find(r => r.id === finalRecord.id);
-         if (exists) return prev.map(r => r.id === finalRecord.id ? finalRecord : r);
-         return [...prev, finalRecord];
-      });
-      
-      setEditingRecord(null);
-      toast.success("Punch regulated and daily hours recalculated");
-    } catch (error) {
-      console.error("Failed to regulate punch:", error);
-      toast.error("Failed to save the regulated punch");
-    } finally {
-      setSavingRegulation(false);
-    }
-  };
-
-  const openRegulationModal = (dateStr: string, existingRecord?: AttendanceRecord) => {
-      const tenantId = profile?.tenantId;
-      if (!selectedWorker || !tenantId) return;
-      if (existingRecord) {
-          setEditingRecord(existingRecord);
-          setRegulateType('IN');
-          const firstIn = existingRecord.timeline?.find(p => p.type === 'IN');
-          if (firstIn) {
-              const time = new Date(firstIn.timestamp);
-              setRegulateTime(`${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`);
-          } else {
-              setRegulateTime('09:00');
-          }
-      } else {
-          setEditingRecord({
-              id: `${tenantId}_${selectedWorker.id}_${dateStr}`,
-              tenantId: tenantId,
-              workerId: selectedWorker.id,
-              workerName: selectedWorker.name,
-              date: dateStr,
-              shiftId: selectedWorker.shiftId || 'default',
-              timeline: [],
-              status: 'ABSENT',
-              lateStatus: { isLate: false, lateByMins: 0, penaltyApplied: false },
-              hours: { gross: 0, net: 0, overtime: 0 }
-          });
-          setRegulateType('IN');
-          setRegulateTime('09:00');
-      }
+  // 5. Open unified Manual Punch Correction Modal (P0 + E25 Immutable Audit Trail)
+  const openCorrectionModal = (dateStr: string, existingRecord?: AttendanceRecord) => {
+    if (!selectedWorker || !profile?.tenantId) return;
+    setCorrectionTarget({
+      date: dateStr,
+      record: existingRecord || null,
+    });
   };
 
   if (loading) {
@@ -600,21 +546,34 @@ export const WorkerHistoryScreen: React.FC = () => {
                                     
                                     {(profile?.role === 'TENANT_ADMIN' || profile?.role === 'FACTORY_OWNER' || profile?.role === 'MANAGER' || profile?.role === 'SUPERVISOR') && (
                                       <button 
-                                        onClick={() => {
-                                            if (!limits?.regulatePunchEnabled) {
-                                                alert("Manually regulating and overriding punches is a premium feature. Please upgrade your plan.");
-                                                return;
-                                            }
-                                            openRegulationModal(log.date, log.record);
-                                        }}
-                                        className="mt-2 text-[10px] font-bold text-blue-600 bg-blue-50 hover:bg-blue-100 px-2 py-1 rounded flex items-center transition-colors"
+                                        type="button"
+                                        onClick={() => openCorrectionModal(log.date, log.record)}
+                                        className="mt-2 text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors cursor-pointer"
+                                        title="Edit Punch Time"
                                       >
-                                        {!limits?.regulatePunchEnabled ? <Lock size={10} className="mr-1" /> : <Edit size={10} className="mr-1" />}
-                                        Regulate
+                                        <Pencil size={11} />
+                                        <span>Edit Punch</span>
                                       </button>
                                     )}
                                 </div>
                             </div>
+
+                            {log.record?.auditTrail?.some((a) => a.action === 'MANUAL_CORRECTION') && (
+                              <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-blue-50/70 border border-blue-100 text-[11px] text-blue-800 flex items-center justify-between gap-2">
+                                <span className="font-semibold flex items-center gap-1">
+                                  <Pencil size={11} />
+                                  <span>
+                                    Manually Corrected:{' '}
+                                    {
+                                      [...log.record.auditTrail]
+                                        .reverse()
+                                        .find((a) => a.action === 'MANUAL_CORRECTION')?.reason
+                                    }
+                                  </span>
+                                </span>
+                                <span className="text-[10px] font-mono text-blue-600">E25 Logged</span>
+                              </div>
+                            )}
 
                             {/* Detailed Expandable Timeline */}
                             {sortedTimeline.length > 0 && (
@@ -652,14 +611,16 @@ export const WorkerHistoryScreen: React.FC = () => {
                                    ) : (
                                        <div className="space-y-2 mt-3">
                                            {sortedTimeline.map((punch, idx) => {
-                                               const isRegulated = punch.device === 'MANUAL_OVERRIDE_BY_ADMIN';
+                                               const isRegulated =
+                                                 punch.device === 'MANUAL_OVERRIDE_BY_ADMIN' ||
+                                                 punch.device === 'MANUAL_CORRECTION_BY_MANAGER';
                                                return (
                                                    <div key={idx} className="flex justify-between items-center text-gray-600 bg-white p-2 rounded border border-gray-100 shadow-sm">
                                                         <div className="flex items-center flex-wrap gap-1">
                                                             <div className={`w-2 h-2 rounded-full mr-1 ${punch.type === 'IN' ? 'bg-green-500' : 'bg-red-500'}`}></div>
                                                             <span className="font-bold uppercase tracking-wide mr-1">{punch.type}</span>
                                                             {isRegulated && (
-                                                                <span className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded uppercase font-bold">Regulated</span>
+                                                                <span className="text-[9px] bg-blue-100 text-blue-700 px-1.5 py-0.5 rounded uppercase font-bold">Corrected</span>
                                                             )}
                                                             {punch.isOutOfGeofence && (
                                                                 <span className="text-[9px] bg-orange-100 text-orange-700 px-1.5 py-0.5 rounded uppercase font-bold flex items-center" title="Outside Geofence">
@@ -748,60 +709,46 @@ export const WorkerHistoryScreen: React.FC = () => {
         </div>
       )}
 
-      {/* REGULATION MODAL */}
-      {editingRecord && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 animate-in fade-in">
-          <div className="bg-white rounded-2xl p-6 w-full max-w-sm shadow-xl animate-in zoom-in-95">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="font-bold text-gray-800">Regulate Punch</h3>
-              <button onClick={() => setEditingRecord(null)} className="text-gray-400 hover:text-gray-600 bg-gray-50 hover:bg-gray-100 p-1.5 rounded-full transition-colors">
-                <X size={20} />
-              </button>
-            </div>
-            
-            <p className="text-sm text-gray-600 mb-6 bg-blue-50 border border-blue-100 p-3 rounded-xl">
-              Modifying punch for <span className="font-bold text-blue-800">{new Date(editingRecord.date).toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric'})}</span>.
-            </p>
-
-            <div className="space-y-5 mb-8">
-              <div>
-                <label className="text-xs font-bold text-gray-500 uppercase">Punch Action</label>
-                <div className="flex space-x-2 mt-2">
-                  <button 
-                    onClick={() => setRegulateType('IN')}
-                    className={`flex-1 py-3 rounded-xl font-bold text-sm border-2 transition-all ${regulateType === 'IN' ? 'bg-green-50 border-green-500 text-green-700 shadow-sm' : 'border-gray-100 bg-white text-gray-400'}`}
-                  >
-                    Check IN
-                  </button>
-                  <button 
-                    onClick={() => setRegulateType('OUT')}
-                    className={`flex-1 py-3 rounded-xl font-bold text-sm border-2 transition-all ${regulateType === 'OUT' ? 'bg-red-50 border-red-500 text-red-700 shadow-sm' : 'border-gray-100 bg-white text-gray-400'}`}
-                  >
-                    Check OUT
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="text-xs font-bold text-gray-500 uppercase">Correct Time</label>
-                <input 
-                  type="time" 
-                  value={regulateTime}
-                  onChange={(e) => setRegulateTime(e.target.value)}
-                  className="w-full p-4 mt-2 bg-gray-50 border border-gray-200 rounded-xl outline-none font-bold text-lg text-center tracking-widest focus:ring-2 focus:ring-blue-500 transition-all"
-                />
-              </div>
-            </div>
-
-            <button
-              onClick={handleSaveRegulation}
-              disabled={savingRegulation}
-              className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-4 rounded-xl flex justify-center items-center disabled:opacity-50 transition-colors shadow-lg shadow-blue-600/30"
-            >
-              {savingRegulation ? 'Saving...' : <><PlusCircle size={20} className="mr-2" /> Save Regulation</>}
-            </button>
-          </div>
-        </div>
+      {/* UNIFIED MANUAL PUNCH CORRECTION MODAL (P0 + E25 AUDIT TRAIL) */}
+      {correctionTarget && selectedWorker && profile?.tenantId && (
+        <ManualPunchCorrectionModal
+          isOpen={Boolean(correctionTarget)}
+          onClose={() => setCorrectionTarget(null)}
+          tenantId={profile.tenantId}
+          worker={selectedWorker}
+          date={correctionTarget.date}
+          existingRecord={correctionTarget.record}
+          orgSettings={settings}
+          actorId={profile.uid || profile.email || 'manager'}
+          actorName={profile.name || profile.email || 'Manager'}
+          actorRole={profile.activeRole || profile.role || 'MANAGER'}
+          onSaved={(result) => {
+            setAttendanceHistory((prev) => {
+              const exists = prev.some(
+                (r) => (r.date || '').slice(0, 10) === result.record.date
+              );
+              const next = exists
+                ? prev.map((r) =>
+                    (r.date || '').slice(0, 10) === result.record.date ? result.record : r
+                  )
+                : [result.record, ...prev];
+              return next.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+            });
+            if (result.updatedWorker) {
+              setWorkers((prev) =>
+                prev.map((w) => (w.id === result.updatedWorker!.id ? result.updatedWorker! : w))
+              );
+            }
+            const leaveMsg = result.leaveCancelled ? ' Approved leave cancelled & refunded.' : '';
+            toast.success(
+              `Punch corrected (${result.record.hours.net.toFixed(1)}h net${
+                result.record.hours.overtime > 0
+                  ? `, +${result.record.hours.overtime.toFixed(1)}h OT`
+                  : ''
+              }).${leaveMsg} Logged to E25 audit trail.`
+            );
+          }}
+        />
       )}
 
       {/* Earned Wage Access Modal */}

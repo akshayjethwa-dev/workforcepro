@@ -8,7 +8,7 @@ export type SyncStatus =
 
 export interface OfflineQueueItem {
   id?: number;
-  entityType: 'ATTENDANCE' | 'ADVANCE' | 'TASK' | 'EXPENSE' | 'MAGIC_LINK';
+  entityType: 'ATTENDANCE' | 'ADVANCE' | 'TASK' | 'EXPENSE' | 'MAGIC_LINK' | 'PUNCH_CORRECTION';
   recordId: string;
   tenantId: string;
   workerId: string;
@@ -331,6 +331,7 @@ export interface OrgSettings {
   maxGpsAccuracyMeters?: number; // default 50m
   allowLowAccuracy?: boolean; // allow low accuracy punch with flag
   autoPunchEnabled?: boolean;
+  enableFieldOperations?: boolean;
   breadcrumbsEnabled?: boolean;
   breadcrumbsConfig?: BreadcrumbsConfig;
   safetyCheckInConfig?: SafetyCheckInConfig;
@@ -413,6 +414,7 @@ export interface DeviceIntegrityVerdict {
     overrideCode: string;
   };
   isAttestationOutageBypass?: boolean;
+  attestationFlag?: 'ATTESTATION_OUTAGE' | 'ATTESTATION_VERIFIED' | 'ATTESTATION_FAILED';
   isOlderDeviceFallback?: boolean;
   attestationLatencyMs?: number;
   retryCount?: number;
@@ -452,8 +454,10 @@ export interface Punch {
   integrityLevel?: DeviceIntegrityLevel;
   integrityVerdict?: DeviceIntegrityVerdict;
   isSupervisorOverridden?: boolean;
+  overrideReason?: string;
   isEmulatorBlocked?: boolean;
   isAttestationOutageBypass?: boolean;
+  attestationFlag?: 'ATTESTATION_OUTAGE' | 'ATTESTATION_VERIFIED' | 'ATTESTATION_FAILED';
   isOlderDeviceFallback?: boolean;
 }
 
@@ -621,7 +625,14 @@ export interface WageStructureAuditResult {
   statutoryMinimumWageDaily: number;
   isMinimumWageViolation: boolean;
   minimumWageGap: number;
+  minimumWageComparableMonthly?: number;
+  dailyRateEntered?: number;
   minimumWageWarning?: string;
+  softWarning?: string;
+  pfEsiImpactWarning?: string;
+  isMinimumWageOverridden?: boolean;
+  minimumWageOverrideReason?: string;
+  /** @deprecated Minimum wage check now emits a softWarning (override allowed with acknowledgement & reason). */
   blockingErrorCode?: 'MINIMUM_WAGE_VIOLATION';
 
   complianceFlags: WageComplianceFlag[];
@@ -652,12 +663,29 @@ export interface PayrollServerValidationResult {
   isPayrollBlocked?: boolean;
   blockingErrorCode?: 'MINIMUM_WAGE_VIOLATION';
   blockingReason?: string;
+  softWarning?: string;
   nonCompliantCount: number;
   minimumWageViolationCount: number;
   totalGapAmount: number;
   flaggedWorkers: WageStructureAuditResult[];
   blockingMinimumWageWorkers?: WageStructureAuditResult[];
+  minimumWageSoftWarningWorkers?: WageStructureAuditResult[];
   allResults: WageStructureAuditResult[];
+}
+
+export interface MinimumWageOverrideMetadata {
+  acknowledged: boolean;
+  acknowledgementStatement: string;
+  reason: string;
+  overriddenBy: string;
+  overriddenByName?: string;
+  overriddenAt: string;
+  enteredMonthlyEquivalent: number;
+  enteredDailyRate?: number;
+  dailyMultiplier?: 26 | 30;
+  state: string;
+  statutoryMinimumWageMonthly: number;
+  pfEsiImpactAcknowledged: boolean;
 }
 
 export interface OneNumberSalaryCalculation {
@@ -677,6 +705,9 @@ export interface OneNumberSalaryCalculation {
   isBelowMinimumWage: boolean;
   minimumWageShortfall: number;
   minimumWageWarning?: string;
+  softWarning?: string;
+  pfEsiImpactWarning?: string;
+  requiresMinimumWageOverride?: boolean;
   pfStatutoryCeiling: number;
   pfQualifyingWage: number;
   isPfCappedAtCeiling: boolean;
@@ -717,6 +748,7 @@ export interface WageConfig {
   pfComplianceLiabilityAcknowledgedAt?: string;
   pfComplianceLiabilityAcknowledgedBy?: string;
   pfComplianceLiabilityStatement?: string;
+  minimumWageOverride?: MinimumWageOverrideMetadata;
 }
 
 export interface WorkerBankDetails {
@@ -1381,6 +1413,8 @@ export type ScreenName =
   | 'ATTENDANCE_KIOSK'
   | 'PAYROLL'
   | 'ATTENDANCE'
+  | 'FIELD_OPS'
+  | 'DEV_TOOLS'
   | 'DAILY_LOGS'
   | 'TEAM'
   | 'SETTINGS'
@@ -1641,6 +1675,7 @@ export type InboxActionType =
   | 'ADVANCE_APPROVAL' 
   | 'EXPENSE_APPROVAL'
   | 'ATTENDANCE_EXCEPTION' 
+  | 'PUNCH_CORRECTION'
   | 'OVERTIME_APPROVAL'
   | 'PAYROLL_SIGNOFF' 
   | 'LEAVE_REQUEST' 
@@ -1681,6 +1716,7 @@ export interface InboxItem {
   details: {
     punch?: Punch;
     attendanceRecord?: AttendanceRecord;
+    punchCorrection?: PunchCorrectionRequest;
     advance?: Advance;
     expenseClaim?: ExpenseClaim;
     conflict?: PunchConflict;
@@ -1724,6 +1760,10 @@ export interface InboxItem {
     deviceOs?: string;
     deviceFingerprint?: string;
     attestationSummary?: string;
+    attestationOutage?: boolean;
+    attestationFlag?: string;
+    isAttestationOutageBypass?: boolean;
+    punchType?: 'IN' | 'OUT';
     gpsAccuracyMeters?: number;
     siteName?: string;
     // Overtime Approval Edge Case
@@ -1907,6 +1947,7 @@ export interface FieldPunchPayload {
     overrideCode: string;
   };
   attestationRetryCount?: number;
+  isAttestationOutage?: boolean;
 }
 
 export interface BoundDevicePunchResult {
@@ -1943,6 +1984,8 @@ export interface BoundDevicePunchResult {
   deviceTimestamp?: string;
   tokenRenewedUntil?: string;
   integrityVerdict?: DeviceIntegrityVerdict;
+  attestationFlag?: 'ATTESTATION_OUTAGE' | 'ATTESTATION_VERIFIED' | 'ATTESTATION_FAILED';
+  isAttestationOutageBypass?: boolean;
   canRequestSupervisorOverride?: boolean;
   requiresSupervisorOverride?: boolean;
 }
@@ -2334,12 +2377,83 @@ export interface DisambiguationChoice {
 
 export interface AttendanceAuditTrailEntry {
   id?: string;
-  channel: 'APP' | 'WHATSAPP' | 'KIOSK' | 'AUTO_PUNCH';
+  channel: 'APP' | 'WHATSAPP' | 'KIOSK' | 'AUTO_PUNCH' | 'MANAGER_PORTAL';
   source: string;
   timestamp: string;
   ipOrPhone?: string;
-  action: 'PUNCH_IN' | 'PUNCH_OUT' | 'DUPLICATE_SUPPRESSED' | 'ANOMALY_FLAGGED' | 'OPT_OUT' | 'OPT_IN';
+  action: 'PUNCH_IN' | 'PUNCH_OUT' | 'DUPLICATE_SUPPRESSED' | 'ANOMALY_FLAGGED' | 'OPT_OUT' | 'OPT_IN' | 'MANUAL_CORRECTION';
+  actorId?: string;
+  actorName?: string;
+  actorRole?: string;
+  originalTime?: string;
+  newTime?: string;
+  reason?: string;
   notes?: string;
+}
+
+export type PunchCorrectionRequestStatus =
+  | 'PENDING_LOCAL'
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED';
+
+export interface PunchCorrectionRequest {
+  id: string;
+  tenantId: string;
+  branchId?: string;
+  workerId: string;
+  workerName: string;
+  workerPhone?: string;
+  workerDesignation?: string;
+  attendanceRecordId: string;
+  date: string; // YYYY-MM-DD
+  originalInTime?: string; // ISO or HH:mm
+  originalOutTime?: string; // ISO or HH:mm
+  requestedInTime?: string; // ISO timestamp
+  requestedOutTime?: string; // ISO timestamp
+  reason: string;
+  notes?: string;
+  status: PunchCorrectionRequestStatus;
+  source: 'WORKER_MAGIC_LINK' | 'WORKER_APP';
+  submittedAt: string;
+  offlineQueued?: boolean;
+  inboxItemId?: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  resolutionNotes?: string;
+}
+
+export interface PunchCorrectionAuditEntry {
+  id: string;
+  tenantId: string;
+  branchId?: string;
+  attendanceRecordId: string;
+  workerId: string;
+  workerName: string;
+  date: string; // YYYY-MM-DD
+  actorId: string;
+  actorName: string;
+  actorRole: string;
+  originalInTime: string | null;
+  originalOutTime: string | null;
+  originalTime: string; // Concise canonical before-value for E25 audit
+  newInTime: string | null;
+  newOutTime: string | null;
+  newTime: string; // Concise canonical after-value for E25 audit
+  reason: string;
+  notes?: string;
+  leaveCancelled?: boolean;
+  cancelledLeaveType?: string;
+  previousStatus?: string;
+  newStatus: string;
+  previousNetHours: number;
+  newNetHours: number;
+  previousOvertimeHours: number;
+  newOvertimeHours: number;
+  source: 'MANAGER_MANUAL_EDIT' | 'WORKER_REQUEST_APPROVED';
+  requestId?: string;
+  createdAt: string;
+  immutable: true;
 }
 
 export interface WhatsAppBridgeConfig {
@@ -2791,6 +2905,7 @@ export interface FnfSettlementRecord {
 
 export type BonusEligibilityStatus =
   | 'ELIGIBLE'
+  | 'ELIGIBLE_EMPLOYER_OPT_IN'
   | 'DISQUALIFIED_ABOVE_21K'
   | 'PART_YEAR_BELOW_30_DAYS';
 
@@ -2837,6 +2952,8 @@ export interface BonusFormARegister {
   allocableSurplusPercentage: 60 | 67;
   allocableSurplus: number;
   isEmployerLossMaking: boolean;
+  appliedBonusRatePct?: number;
+  deviationFootnote?: string;
 }
 
 export interface BonusFormBSetOnSetOffRow {
@@ -2867,8 +2984,9 @@ export interface BonusEmployeeCalculation {
   isPartYearProrated: boolean;
   eligibilityStatus: BonusEligibilityStatus;
   isStatutoryEligible: boolean;
+  includedViaAbove21kOptIn?: boolean;
   disqualificationReason?: string;
-  bonusRatePct: number; // 8.33 to 20.00
+  bonusRatePct: number; // Default 8.33 to 20.00; custom rates allowed with override
   statutoryBonusAmount: number;
   // Ex-gratia support for > ₹21,000/month employees (excluded from statutory registers)
   exGratiaAmount: number;
@@ -2922,6 +3040,10 @@ export interface BonusFormDReturn {
   formCExemptionFiledRef?: string;
   statutoryDeadlineDate: string;
   paidWithinEightMonths: boolean;
+  isCustomRateDeviation?: boolean;
+  isZeroRateExemptionRequired?: boolean;
+  includeAbove21kOptIn?: boolean;
+  deviationFootnote?: string;
 }
 
 export interface BonusOffCycleRun {
@@ -2930,6 +3052,13 @@ export interface BonusOffCycleRun {
   financialYear: string;
   payoutDate: string;
   bonusRatePct: number;
+  isCustomRateOutsideRange?: boolean;
+  applyCustomRateOverride?: boolean;
+  isZeroRateExemptionRequired?: boolean;
+  includeAbove21kOptIn?: boolean;
+  includedAbove21kCount?: number;
+  customRateReason?: string;
+  deviationFootnote?: string;
   isEmployerLossMaking: boolean;
   formCExemptionRequired: boolean;
   formCExemptionFiledRef?: string;

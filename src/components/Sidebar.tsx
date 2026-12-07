@@ -35,18 +35,28 @@ import {
   FileText,
   ChevronDown,
   ChevronRight,
+  Navigation,
+  Terminal,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import { useTheme } from '../contexts/ThemeContext';
 import { useEntitlements } from '../contexts/EntitlementContext';
-import { ScreenName } from '../types/index';
+import { ScreenName, OrgSettings } from '../types/index';
 import { dbService } from '../services/db';
 import { inboxService } from '../services/inboxService';
 import { expenseService } from '../services/expenseService';
 import { auth } from '../lib/firebase';
 import { TruncatedText } from './TruncatedText';
 import { ROLE_METADATA } from '../services/rbacService';
+import {
+  isFieldOperationsEnabled,
+  isDevToolsAccessible,
+  getSuperAdminDevToolsFlag,
+  setSuperAdminDevToolsFlag,
+  DEV_TOOLS_VISIBILITY_EVENT,
+  ORG_SETTINGS_UPDATED_EVENT,
+} from '../utils/featureAccess';
 
 interface Props {
   isOpen: boolean;
@@ -67,7 +77,7 @@ export const Sidebar: React.FC<Props> = ({
   isDesktop = false,
   onOpenGuide,
 }) => {
-  const { profile, activeRole, branchScope, isImpersonating } = useAuth();
+  const { profile, activeRole, tenantPlan, branchScope, isImpersonating } = useAuth();
   const { toast } = useToast();
   const { effectiveBranding } = useTheme();
   const { isEntitled } = useEntitlements();
@@ -85,6 +95,50 @@ export const Sidebar: React.FC<Props> = ({
   const [isDeleting, setIsDeleting] = useState(false);
   const [inboxCount, setInboxCount] = useState(0);
   const [pendingFinanceCount, setPendingFinanceCount] = useState(0);
+  const [orgSettings, setOrgSettings] = useState<OrgSettings | null>(null);
+  const [superAdminDevToggle, setSuperAdminDevToggle] = useState<boolean>(() =>
+    getSuperAdminDevToolsFlag()
+  );
+
+  useEffect(() => {
+    let active = true;
+    const loadOrgSettings = () => {
+      if (!profile?.tenantId) {
+        if (active) setOrgSettings(null);
+        return;
+      }
+      dbService
+        .getOrgSettings(profile.tenantId)
+        .then((s) => {
+          if (active && s) setOrgSettings(s);
+        })
+        .catch(() => {});
+    };
+    loadOrgSettings();
+
+    const handleOrgUpdated = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (detail?.settings) {
+        setOrgSettings(detail.settings);
+      } else {
+        loadOrgSettings();
+      }
+    };
+    const handleDevToolsChanged = () => {
+      setSuperAdminDevToggle(getSuperAdminDevToolsFlag());
+    };
+
+    window.addEventListener(ORG_SETTINGS_UPDATED_EVENT, handleOrgUpdated);
+    window.addEventListener(DEV_TOOLS_VISIBILITY_EVENT, handleDevToolsChanged);
+    return () => {
+      active = false;
+      window.removeEventListener(ORG_SETTINGS_UPDATED_EVENT, handleOrgUpdated);
+      window.removeEventListener(DEV_TOOLS_VISIBILITY_EVENT, handleDevToolsChanged);
+    };
+  }, [profile?.tenantId]);
+
+  const showFieldOperationsNav = isFieldOperationsEnabled({ tenantPlan, orgSettings });
+  const showSuperAdminDevToolsNav = isSuperAdmin && isDevToolsAccessible(activeRole);
 
   const ADVANCED_HR_SCREENS: ScreenName[] = [
     'ADVANCED_HR_SETTINGS',
@@ -107,15 +161,24 @@ export const Sidebar: React.FC<Props> = ({
   }, [isOnAdvancedHrScreen]);
 
   useEffect(() => {
-    if (profile?.tenantId && isTenantAdmin) {
-      inboxService
-        .getPendingCount(profile.tenantId, profile)
-        .then((count) => setInboxCount(count))
-        .catch(() => {});
-    } else {
-      setInboxCount(0);
-    }
-  }, [profile?.tenantId, currentScreen, isTenantAdmin, profile]);
+    const refreshInboxCount = () => {
+      if (profile?.tenantId && (isTenantAdmin || isManager)) {
+        inboxService
+          .getPendingCount(profile.tenantId, profile)
+          .then((count) => setInboxCount(count))
+          .catch(() => {});
+      } else {
+        setInboxCount(0);
+      }
+    };
+    refreshInboxCount();
+    window.addEventListener('workerCorrectionRequestsUpdated', refreshInboxCount);
+    window.addEventListener('expenseClaimsChanged', refreshInboxCount);
+    return () => {
+      window.removeEventListener('workerCorrectionRequestsUpdated', refreshInboxCount);
+      window.removeEventListener('expenseClaimsChanged', refreshInboxCount);
+    };
+  }, [profile?.tenantId, currentScreen, isTenantAdmin, isManager, profile]);
 
   useEffect(() => {
     const refreshFinanceCount = () => {
@@ -313,6 +376,40 @@ export const Sidebar: React.FC<Props> = ({
             <NavItem icon={Handshake} label="Resellers" screen="SUPER_ADMIN_RESELLERS" />
             <NavItem icon={TrendingUp} label="Revenue" screen="SUPER_ADMIN_REVENUE" />
             <NavItem icon={Sliders} label="System Settings" screen="SUPER_ADMIN_SETTINGS" />
+
+            {/* Secret Super Admin Developer Tools Toggle */}
+            <div className="pt-2 mt-2 border-t border-slate-100 space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !superAdminDevToggle;
+                  setSuperAdminDevToolsFlag(next);
+                  setSuperAdminDevToggle(next);
+                  toast.info(
+                    next ? 'Developer Tools route unlocked' : 'Developer Tools route hidden'
+                  );
+                }}
+                className="flex items-center justify-between w-full px-3 py-1.5 rounded-lg text-[11px] font-medium text-slate-400 hover:text-slate-700 hover:bg-slate-100/70 transition-colors cursor-pointer"
+                title="Toggle hidden Developer Settings (/dev-tools) access"
+              >
+                <span className="flex items-center gap-2">
+                  <Terminal size={13} />
+                  <span>Dev Tools Access</span>
+                </span>
+                <span
+                  className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                    superAdminDevToggle
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-slate-100 text-slate-500'
+                  }`}
+                >
+                  {superAdminDevToggle ? 'ON' : 'OFF'}
+                </span>
+              </button>
+              {showSuperAdminDevToolsNav && (
+                <NavItem icon={Terminal} label="Developer Settings" screen="DEV_TOOLS" badge="QA" />
+              )}
+            </div>
           </div>
         )}
 
@@ -348,6 +445,10 @@ export const Sidebar: React.FC<Props> = ({
               />
               <NavItem icon={Users} label="Workers" screen="WORKERS" matchScreens={['WORKERS', 'ADD_WORKER']} />
               <NavItem icon={Clock} label="Attendance" screen="ATTENDANCE" />
+              {showFieldOperationsNav && (
+                <NavItem icon={Navigation} label="Field Operations" screen="FIELD_OPS" />
+              )}
+              <NavItem icon={History} label="Worker History" screen="WORKER_HISTORY" />
               <NavItem
                 icon={Landmark}
                 label="Finance Dashboard"
@@ -486,7 +587,17 @@ export const Sidebar: React.FC<Props> = ({
                 Branch Operations
               </div>
               <NavItem icon={Home} label="Dashboard" screen="DASHBOARD" />
+              <NavItem
+                icon={Inbox}
+                label="Action Inbox"
+                screen="INBOX"
+                badge={inboxCount > 0 ? `${inboxCount}` : undefined}
+              />
               <NavItem icon={Clock} label="Attendance" screen="ATTENDANCE" badge="Branch" />
+              {showFieldOperationsNav && (
+                <NavItem icon={Navigation} label="Field Operations" screen="FIELD_OPS" />
+              )}
+              <NavItem icon={History} label="Worker History" screen="WORKER_HISTORY" />
               <NavItem icon={PieChart} label="Reports" screen="REPORTS" />
             </div>
           </div>

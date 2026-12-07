@@ -29,7 +29,7 @@ import {
   Sun,
   IndianRupee,
   Navigation,
-  ShieldAlert
+  Pencil
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
@@ -37,26 +37,24 @@ import { useTheme } from '../contexts/ThemeContext';
 import { dbService } from '../services/db';
 import { attendanceLogic } from '../services/attendanceLogic';
 import { syncService } from '../services/syncService';
-import { Worker, AttendanceRecord, OrgSettings, Advance } from '../types/index';
+import { Worker, AttendanceRecord, OrgSettings, Advance, ScreenName } from '../types/index';
 import { geoUtils } from '../utils/geo';
 import { FRONTLINE_TOUCH, triggerFrontlineHaptic } from '../utils/frontlineTouch';
-import { FrontlineWipeOverlay } from '../components/FrontlineWipeOverlay';
-import { FrontlineErgonomicsModal } from '../components/FrontlineErgonomicsModal';
 import { FieldStatusBadge } from '../components/FieldStatusBadge';
 import { TruncatedText } from '../components/TruncatedText';
 import { ResponsiveDataTable, ResponsiveColumn } from '../components/ResponsiveDataTable';
-import { A11yAuditModal } from '../components/A11yAuditModal';
 import { WorkerEwaModal } from '../components/WorkerEwaModal';
-import { ShiftRouteMapModal } from '../components/ShiftRouteMapModal';
-import { SupervisorSafetyMonitorModal } from '../components/SupervisorSafetyMonitorModal';
-import { breadcrumbService } from '../services/breadcrumbService';
-import { safetyCheckInService } from '../services/safetyCheckInService';
+import { ManualPunchCorrectionModal } from '../components/ManualPunchCorrectionModal';
+import { isFieldOperationsEnabled, ORG_SETTINGS_UPDATED_EVENT } from '../utils/featureAccess';
 
-export const AttendanceScreen: React.FC = () => {
-  const { profile, branchScope } = useAuth();
+interface AttendanceScreenProps {
+  onNavigate?: (screen: ScreenName) => void;
+}
+
+export const AttendanceScreen: React.FC<AttendanceScreenProps> = ({ onNavigate }) => {
+  const { profile, branchScope, tenantPlan } = useAuth();
   const { toast } = useToast();
   const { isFieldMode, toggleFieldMode } = useTheme();
-  const [isA11yModalOpen, setA11yModalOpen] = useState(false);
   const [workers, setWorkers] = useState<Worker[]>([]);
   const [attendanceMap, setAttendanceMap] = useState<Record<string, AttendanceRecord>>({});
   const [settings, setSettings] = useState<OrgSettings>({ shifts: [], enableBreakTracking: false });
@@ -68,13 +66,8 @@ export const AttendanceScreen: React.FC = () => {
   const [expandedLogs, setExpandedLogs] = useState<Set<string>>(new Set());
   const [searchTerm, setSearchTerm] = useState('');
   const [filterTab, setFilterTab] = useState<'ALL' | 'ACTIVE' | 'COMPLETED' | 'ABSENT' | 'LEAVE'>('ALL');
-  
-  // Frontline Ergonomics & Touch Target State
+
   const [selectedQuickWorkerId, setSelectedQuickWorkerId] = useState<string>('');
-  const [isErgonomicsModalOpen, setIsErgonomicsModalOpen] = useState(false);
-  const [isAuditOverlayActive, setIsAuditOverlayActive] = useState(false);
-  const [isThumbReachMode, setIsThumbReachMode] = useState(false);
-  const [isScreenLockedForWipe, setIsScreenLockedForWipe] = useState(false);
   const [isConflictModalOpen, setIsConflictModalOpen] = useState(false);
   const [unresolvedConflictsCount, setUnresolvedConflictsCount] = useState(0);
   const [isNumericKeypadOpen, setIsNumericKeypadOpen] = useState(false);
@@ -84,23 +77,28 @@ export const AttendanceScreen: React.FC = () => {
   const [leaveModalWorker, setLeaveModalWorker] = useState<Worker | null>(null);
   const [selectedLeaveReason, setSelectedLeaveReason] = useState('Sick / Medical Leave');
 
-  // Shift-Scoped Breadcrumbs Modal State (Key AC 6)
-  const [showShiftRouteModal, setShowShiftRouteModal] = useState<boolean>(false);
-  const [selectedWorkerForRoute, setSelectedWorkerForRoute] = useState<string | undefined>(undefined);
-  const [activeShiftCount, setActiveShiftCount] = useState<number>(0);
-
-  // Lone Worker Safety Monitor Modal State
-  const [showSafetyMonitorModal, setShowSafetyMonitorModal] = useState<boolean>(false);
-  const [activePanicCount, setActivePanicCount] = useState<number>(0);
+  // Manual Punch Correction Modal state (P0)
+  const [editPunchWorker, setEditPunchWorker] = useState<Worker | null>(null);
 
   useEffect(() => {
-    if (profile?.tenantId) {
-      const active = breadcrumbService.getActiveShiftWorkers(profile.tenantId);
-      setActiveShiftCount(active.length);
-      const panics = safetyCheckInService.getActivePanicAlerts(profile.tenantId);
-      setActivePanicCount(panics.length);
-    }
-  }, [profile?.tenantId, attendanceMap]);
+    const handleSettingsUpdated = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (detail?.settings) {
+        setSettings(detail.settings);
+      } else if (profile?.tenantId) {
+        dbService.getOrgSettings(profile.tenantId).then((s) => {
+          if (s) setSettings(s);
+        }).catch(() => {});
+      }
+    };
+    window.addEventListener(ORG_SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+    return () => window.removeEventListener(ORG_SETTINGS_UPDATED_EVENT, handleSettingsUpdated);
+  }, [profile?.tenantId]);
+
+  const showFieldOpsTab = isFieldOperationsEnabled({
+    tenantPlan,
+    orgSettings: settings,
+  });
   const [leaveDurationDays, setLeaveDurationDays] = useState(1);
   const [leaveFieldNotes, setLeaveFieldNotes] = useState('');
 
@@ -206,7 +204,7 @@ export const AttendanceScreen: React.FC = () => {
   }, [profile, branchScope.isBranchScoped, branchScope.primaryBranchId]);
 
   const handlePunch = async (worker: Worker, type: 'IN' | 'OUT') => {
-    if (!profile?.tenantId || isScreenLockedForWipe) return;
+    if (!profile?.tenantId) return;
     
     // Frontline glove feedback: crisp haptic confirmation pulse immediately on tap
     triggerFrontlineHaptic('confirm');
@@ -388,7 +386,7 @@ export const AttendanceScreen: React.FC = () => {
   };
 
   const markOnLeave = async (worker: Worker) => {
-      if (!profile?.tenantId || isScreenLockedForWipe) return;
+      if (!profile?.tenantId) return;
       triggerFrontlineHaptic('light');
 
       const todayDate = new Date().toISOString().split('T')[0];
@@ -514,23 +512,25 @@ export const AttendanceScreen: React.FC = () => {
 
   return (
     <div className="space-y-6 pb-40 relative">
-      {/* Frontline Rain / Moisture Wipe Mode Overlay & Corner Trigger */}
-      <FrontlineWipeOverlay 
-        onLockChange={setIsScreenLockedForWipe} 
-        corner="top-right" 
-        showCornerTrigger={true}
-      />
-
-      {/* Frontline Ergonomics & Touch Target Modal (Auditing across 3 Viewport Sizes) */}
-      <FrontlineErgonomicsModal
-        isOpen={isErgonomicsModalOpen}
-        onClose={() => setIsErgonomicsModalOpen(false)}
-        activeScreenName="Attendance Screen"
-        isAuditOverlayActive={isAuditOverlayActive}
-        onToggleAuditOverlay={() => setIsAuditOverlayActive(!isAuditOverlayActive)}
-        isThumbReachMode={isThumbReachMode}
-        onToggleThumbReachMode={() => setIsThumbReachMode(!isThumbReachMode)}
-      />
+      {/* Attendance / Field Operations Sub-Tab Switcher (Shown only when Pro or Field Ops flag enabled) */}
+      {showFieldOpsTab && onNavigate && (
+        <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200/80">
+          <button
+            type="button"
+            className="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-white text-slate-900 shadow-xs cursor-default"
+          >
+            Daily Punches
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('FIELD_OPS')}
+            className="px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:text-slate-900 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <Navigation size={13} />
+            <span>Field Operations</span>
+          </button>
+        </div>
+      )}
 
       {/* TOOLBAR */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 min-w-0">
@@ -544,130 +544,39 @@ export const AttendanceScreen: React.FC = () => {
             )}
           </div>
           <div className="text-fluid-xs text-slate-500 flex items-center flex-wrap gap-x-2 gap-y-0.5 mt-0.5">
-            <span>Frontline Glove-Safe Touch Standards (≥56px &amp; 72px Clock Confirm)</span>
+            <span>Daily workforce check-ins and punch management</span>
             <span aria-hidden="true" className="text-slate-300">·</span>
             <span className="font-mono tabular-nums text-slate-600">{new Date().toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}</span>
           </div>
         </div>
 
-        {/* Supervisor Controls & Sunlight Field Mode Trigger (min-h-[56px] for gloves) */}
+        {/* Clean Business Controls */}
         <div className="flex items-center gap-2.5 flex-wrap">
-          {/* Field Shift Routes & Breadcrumbs Modal Trigger (Key AC 6) */}
-          <button
-            onClick={() => {
-              triggerFrontlineHaptic('light');
-              setShowShiftRouteModal(true);
-            }}
-            type="button"
-            className="min-h-[56px] px-4 py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-bold text-xs border-2 border-slate-900 shadow-md flex items-center gap-2.5 transition-all cursor-pointer"
-            title="Inspect worker shift routes, breadcrumbs, and live GPS positions"
-            aria-label="Open Shift-Scoped Field Routes"
-          >
-            <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
-              <Navigation size={18} />
-            </div>
-            <div className="text-left">
-              <div className="leading-tight flex items-center gap-1.5">
-                <span>Field Routes</span>
-                {activeShiftCount > 0 && (
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                )}
-              </div>
-              <span className="text-[10px] text-slate-300 font-mono block mt-0.5">
-                {activeShiftCount > 0 ? `${activeShiftCount} Active Shifts` : 'Route Playback'}
-              </span>
-            </div>
-          </button>
-
-          {/* Lone Worker Safety Command Modal Trigger */}
-          <button
-            onClick={() => {
-              triggerFrontlineHaptic('light');
-              setShowSafetyMonitorModal(true);
-            }}
-            type="button"
-            className={`min-h-[56px] px-4 py-2.5 rounded-2xl font-bold text-xs border-2 shadow-md flex items-center gap-2.5 transition-all cursor-pointer ${
-              activePanicCount > 0
-                ? 'bg-rose-700 hover:bg-rose-800 text-white border-rose-500 animate-pulse'
-                : 'bg-slate-900 hover:bg-slate-800 text-white border-slate-900'
-            }`}
-            title="Inspect lone worker check-in statuses, escalation ladder, and panic alerts"
-            aria-label="Open Lone Worker Safety Command"
-          >
-            <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-              activePanicCount > 0 ? 'bg-white text-rose-700' : 'bg-rose-600 text-white'
-            }`}>
-              <ShieldAlert size={18} />
-            </div>
-            <div className="text-left">
-              <div className="leading-tight flex items-center gap-1.5">
-                <span>Lone Safety</span>
-                {activePanicCount > 0 && (
-                  <span className="px-1.5 py-0.2 rounded font-mono text-[9px] font-black bg-rose-500 text-white animate-bounce">
-                    {activePanicCount} SOS
-                  </span>
-                )}
-              </div>
-              <span className="text-[10px] text-slate-300 font-mono block mt-0.5">
-                Check-Ins & SOS
-              </span>
-            </div>
-          </button>
-
-          {/* Quick-Access Field Mode (Sunlight Mode) Toggle */}
+          {/* Quick-Access Sunlight High-Contrast Mode Toggle */}
           <button
             onClick={() => {
               triggerFrontlineHaptic('confirm');
               toggleFieldMode();
               if (!isFieldMode) {
-                toast.success("High-Contrast Field Mode Activated (Sunlight Legibility >= 7:1)");
+                toast.success("High-Contrast Sunlight Mode Activated");
               } else {
-                toast.info("Standard Platform Theme Restored");
+                toast.info("Standard Theme Restored");
               }
             }}
             type="button"
-            className={`min-h-[56px] px-4 py-2.5 rounded-2xl font-black text-xs border-2 shadow-xs flex items-center gap-2.5 transition-all cursor-pointer ${
+            className={`min-h-[48px] px-3.5 py-2 rounded-2xl font-bold text-xs border shadow-xs flex items-center gap-2 transition-all cursor-pointer ${
               isFieldMode
                 ? 'bg-black text-white border-black ring-2 ring-amber-400'
-                : 'bg-white hover:bg-slate-50 text-slate-900 border-slate-300'
+                : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200'
             }`}
-            title={isFieldMode ? 'Sunlight Field Mode ON (7:1 Contrast, 16px+ Type). Tap to disable.' : 'Switch to High-Contrast Field Mode for sunlight readability'}
+            title={isFieldMode ? 'Sunlight High-Contrast Mode ON. Tap to disable.' : 'Switch to High-Contrast Mode for outdoor sunlight readability'}
             aria-pressed={isFieldMode}
-            aria-label="Toggle Sunlight Field Mode"
+            aria-label="Toggle High-Contrast Sunlight Mode"
           >
-            <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${isFieldMode ? 'bg-amber-400 text-black' : 'bg-amber-50 text-amber-600'}`}>
-              <Sun size={20} strokeWidth={isFieldMode ? 2.5 : 2} />
+            <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${isFieldMode ? 'bg-amber-400 text-black' : 'bg-amber-50 text-amber-600'}`}>
+              <Sun size={16} strokeWidth={isFieldMode ? 2.5 : 2} />
             </div>
-            <div className="text-left">
-              <div className="leading-tight flex items-center gap-1.5">
-                <span className="font-black">{isFieldMode ? 'Field Mode (ON)' : 'Field Mode'}</span>
-                <span className={`w-2 h-2 rounded-full ${isFieldMode ? 'bg-emerald-400 animate-pulse' : 'bg-slate-300'}`} />
-              </div>
-              <span className={`text-[10px] font-mono font-medium block mt-0.5 ${isFieldMode ? 'text-amber-200' : 'text-slate-500'}`}>
-                {isFieldMode ? 'Sunlight High-Contrast' : 'Sunlight Optimized'}
-              </span>
-            </div>
-          </button>
-
-          {/* Automated Accessibility (axe-core) Audit Trigger */}
-          <button
-            onClick={() => {
-              triggerFrontlineHaptic('light');
-              setA11yModalOpen(true);
-            }}
-            type="button"
-            className="min-h-[56px] px-3.5 py-2.5 rounded-2xl bg-white hover:bg-slate-50 active:scale-95 text-slate-800 font-bold text-xs border-2 border-slate-300 hover:border-blue-500 shadow-xs flex items-center gap-2 transition-all cursor-pointer"
-            title="Open Automated Accessibility (axe-core) & Contrast Report"
-            aria-label="Run Accessibility Audit"
-          >
-            <ShieldCheck size={18} className="text-blue-600" />
-            <div className="text-left">
-              <div className="leading-tight flex items-center gap-1">
-                <span>A11y Audit</span>
-                <span className="w-2 h-2 rounded-full bg-blue-500" />
-              </div>
-              <span className="text-[10px] text-slate-500 font-mono font-normal">axe-core zero errors</span>
-            </div>
+            <span>{isFieldMode ? 'Sunlight Mode (ON)' : 'Sunlight Mode'}</span>
           </button>
 
           {/* Punch Conflict Resolver Button */}
@@ -677,14 +586,14 @@ export const AttendanceScreen: React.FC = () => {
               setIsConflictModalOpen(true);
             }}
             type="button"
-            className={`min-h-[56px] px-3.5 py-2.5 rounded-2xl font-bold text-xs border-2 shadow-xs flex items-center gap-2.5 transition-all cursor-pointer ${
+            className={`min-h-[48px] px-3.5 py-2 rounded-2xl font-bold text-xs border shadow-xs flex items-center gap-2 transition-all cursor-pointer ${
               unresolvedConflictsCount > 0
                 ? 'bg-purple-50 hover:bg-purple-100 text-purple-950 border-purple-400 ring-2 ring-purple-300/40'
-                : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-300'
+                : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200'
             }`}
             title="Attendance Punch Conflict Resolution Screen"
           >
-            <GitMerge size={18} className={unresolvedConflictsCount > 0 ? 'text-purple-600' : 'text-slate-600'} />
+            <GitMerge size={16} className={unresolvedConflictsCount > 0 ? 'text-purple-600' : 'text-slate-600'} />
             <div className="text-left">
               <div className="leading-tight flex items-center gap-1.5">
                 <span>Conflicts</span>
@@ -699,22 +608,6 @@ export const AttendanceScreen: React.FC = () => {
               <span className="text-[10px] text-slate-500 font-mono font-normal">
                 {unresolvedConflictsCount > 0 ? 'Review Needed' : '0 Conflicts'}
               </span>
-            </div>
-          </button>
-
-          {/* Frontline Audit Button */}
-          <button
-            onClick={() => setIsErgonomicsModalOpen(true)}
-            type="button"
-            className="min-h-[56px] px-3.5 py-2.5 rounded-2xl bg-white hover:bg-slate-50 active:scale-95 text-slate-800 font-bold text-xs border-2 border-slate-300 hover:border-emerald-500 shadow-xs flex items-center gap-2 transition-all cursor-pointer"
-          >
-            <ShieldCheck size={18} className="text-emerald-600" />
-            <div className="text-left">
-              <div className="leading-tight flex items-center gap-1">
-                <span>Touch Audit</span>
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              </div>
-              <span className="text-[10px] text-slate-500 font-mono font-normal">56px & 72px Safe</span>
             </div>
           </button>
 
@@ -1144,12 +1037,20 @@ export const AttendanceScreen: React.FC = () => {
             align: 'center',
             minWidth: 'min-w-[115px]',
             render: (worker) => {
-              const { sortedTimeline, hasOutOfGeofence } = getWorkerAttendanceView(worker);
+              const { record, sortedTimeline, hasOutOfGeofence } = getWorkerAttendanceView(worker);
+              const hasManualEdit = Boolean(
+                record?.auditTrail?.some((a) => a.action === 'MANUAL_CORRECTION')
+              );
               return (
                 <div className="inline-flex flex-col items-center gap-0.5">
                   <span className="font-mono tabular-nums text-slate-700 font-semibold">
                     {sortedTimeline.length} {sortedTimeline.length === 1 ? 'punch' : 'punches'}
                   </span>
+                  {hasManualEdit && (
+                    <span className="text-[10px] text-blue-700 font-semibold inline-flex items-center gap-0.5">
+                      <Pencil size={9} /> Corrected
+                    </span>
+                  )}
                   {hasOutOfGeofence && (
                     <span className="text-[10px] text-amber-700 font-semibold inline-flex items-center gap-0.5">
                       <MapPin size={10} /> Out of Zone
@@ -1199,7 +1100,7 @@ export const AttendanceScreen: React.FC = () => {
             header: 'Quick Punch',
             align: 'right',
             isAction: true,
-            minWidth: 'min-w-[215px]',
+            minWidth: 'min-w-[255px]',
             render: (worker) => {
               const { isInside } = getWorkerAttendanceView(worker);
               return (
@@ -1210,7 +1111,7 @@ export const AttendanceScreen: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => handlePunch(worker, 'IN')}
-                    disabled={isInside || actionLoading === worker.id || isScreenLockedForWipe}
+                    disabled={isInside || actionLoading === worker.id}
                     className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-all cursor-pointer ${
                       isInside
                         ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
@@ -1227,7 +1128,7 @@ export const AttendanceScreen: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => handlePunch(worker, 'OUT')}
-                    disabled={!isInside || actionLoading === worker.id || isScreenLockedForWipe}
+                    disabled={!isInside || actionLoading === worker.id}
                     className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 transition-all cursor-pointer ${
                       !isInside
                         ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
@@ -1245,12 +1146,23 @@ export const AttendanceScreen: React.FC = () => {
                     type="button"
                     onClick={() => {
                       triggerFrontlineHaptic('light');
+                      setEditPunchWorker(worker);
+                    }}
+                    className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-blue-700 hover:text-white bg-blue-50 hover:bg-blue-600 border border-blue-200 transition-colors cursor-pointer"
+                    title="Edit Punch Time"
+                    aria-label={`Edit punch record for ${worker.name}`}
+                  >
+                    <Pencil size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerFrontlineHaptic('light');
                       setLeaveModalWorker(worker);
                       setSelectedLeaveReason('Sick / Medical Leave');
                       setLeaveDurationDays(1);
                       setLeaveFieldNotes('');
                     }}
-                    disabled={isScreenLockedForWipe}
                     className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200 transition-colors cursor-pointer"
                     title="Mark Leave"
                     aria-label={`Mark leave for ${worker.name}`}
@@ -1322,12 +1234,6 @@ export const AttendanceScreen: React.FC = () => {
                       : 'border-slate-200/90 hover:border-slate-300 shadow-xs'
                   }`}
                 >
-                  {isAuditOverlayActive && (
-                    <div className="absolute top-2 right-2 px-2 py-0.5 rounded bg-blue-600 text-white font-mono text-[9px] font-bold z-10 shadow-xs">
-                      56px Targets + 14px Gap
-                    </div>
-                  )}
-
                   <div className="min-w-0">
                     {/* MOBILE CARD HEADER: Worker Name + Status + Time Summary */}
                     <div className="flex justify-between items-start gap-2.5 flex-wrap xs:flex-nowrap min-w-0">
@@ -1442,12 +1348,28 @@ export const AttendanceScreen: React.FC = () => {
                             · {sortedTimeline.length} punches
                           </span>
                         </div>
-                        {sortedTimeline.length > 0 && (
-                          <div className="flex items-center text-blue-600 text-xs">
-                            <span className="mr-1 text-[11px]">{isExpanded ? 'Hide' : 'Timeline'}</span>
-                            {isExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
-                          </div>
-                        )}
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              triggerFrontlineHaptic('light');
+                              setEditPunchWorker(worker);
+                            }}
+                            className="px-2 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            title="Edit Punch Time"
+                            aria-label={`Edit punch for ${worker.name}`}
+                          >
+                            <Pencil size={12} />
+                            <span>Edit</span>
+                          </button>
+                          {sortedTimeline.length > 0 && (
+                            <div className="flex items-center text-blue-600 text-xs">
+                              <span className="mr-1 text-[11px]">{isExpanded ? 'Hide' : 'Timeline'}</span>
+                              {isExpanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                            </div>
+                          )}
+                        </div>
                       </div>
 
                       {!isExpanded || sortedTimeline.length === 0 ? (
@@ -1468,7 +1390,9 @@ export const AttendanceScreen: React.FC = () => {
                         <div className="space-y-1.5 mt-2 max-h-48 overflow-y-auto">
                           {sortedTimeline.map((punch, idx) => {
                             const isRegulated =
-                              punch.device === 'MANUAL_OVERRIDE_BY_ADMIN' || punch.device.includes('Admin');
+                              punch.device === 'MANUAL_OVERRIDE_BY_ADMIN' ||
+                              punch.device === 'MANUAL_CORRECTION_BY_MANAGER' ||
+                              punch.device.includes('Admin');
                             return (
                               <div
                                 key={idx}
@@ -1481,7 +1405,7 @@ export const AttendanceScreen: React.FC = () => {
                                     }`}
                                   />
                                   <span className="font-bold font-sans uppercase text-[11px]">{punch.type}</span>
-                                  {isRegulated && <span className="text-[10px] text-blue-600 font-sans">· Admin</span>}
+                                  {isRegulated && <span className="text-[10px] text-blue-600 font-sans">· Corrected</span>}
                                   {punch.isOutOfGeofence && (
                                     <span className="text-[10px] text-amber-600 font-sans flex items-center gap-0.5">
                                       <MapPin size={10} /> Out of Zone
@@ -1496,12 +1420,27 @@ export const AttendanceScreen: React.FC = () => {
                                     </span>
                                   )}
                                 </div>
-                                <span className="font-bold text-slate-800">
-                                  {new Date(punch.timestamp).toLocaleTimeString([], {
-                                    hour: '2-digit',
-                                    minute: '2-digit',
-                                  })}
-                                </span>
+                                <div className="flex items-center gap-2">
+                                  <span className="font-bold text-slate-800">
+                                    {new Date(punch.timestamp).toLocaleTimeString([], {
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      triggerFrontlineHaptic('light');
+                                      setEditPunchWorker(worker);
+                                    }}
+                                    className="w-7 h-7 rounded-lg bg-blue-50 hover:bg-blue-600 text-blue-700 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+                                    title="Edit Punch Time"
+                                    aria-label={`Edit ${punch.type} punch for ${worker.name}`}
+                                  >
+                                    <Pencil size={12} />
+                                  </button>
+                                </div>
                               </div>
                             );
                           })}
@@ -1510,20 +1449,20 @@ export const AttendanceScreen: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* FRONTLINE ACTIONS STRIP (≥56px Minimum Touch Target) */}
+                  {/* ACTIONS STRIP */}
                   <div className="flex flex-wrap sm:grid sm:grid-cols-5 gap-2.5 sm:gap-3 mt-4 pt-3.5 border-t border-slate-100">
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
                         handlePunch(worker, 'IN');
                       }}
-                      disabled={isInside || actionLoading === worker.id || isScreenLockedForWipe}
+                      disabled={isInside || actionLoading === worker.id}
                       className={`flex-1 min-w-[7.5rem] sm:min-w-0 sm:col-span-2 min-h-[3.5rem] flex items-center justify-center px-3 py-2.5 rounded-2xl text-fluid-sm font-black transition-all active:scale-95 cursor-pointer border-2 ${
                         isInside
                           ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-60'
                           : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-500 shadow-md active:bg-emerald-800'
                       }`}
-                      title="Punch In (Frontline safe 56px touch target)"
+                      title="Punch In"
                     >
                       {actionLoading === worker.id ? (
                         <Loader2 className="animate-spin" size={20} />
@@ -1540,13 +1479,13 @@ export const AttendanceScreen: React.FC = () => {
                         e.stopPropagation();
                         handlePunch(worker, 'OUT');
                       }}
-                      disabled={!isInside || actionLoading === worker.id || isScreenLockedForWipe}
+                      disabled={!isInside || actionLoading === worker.id}
                       className={`flex-1 min-w-[7.5rem] sm:min-w-0 sm:col-span-2 min-h-[3.5rem] flex items-center justify-center px-3 py-2.5 rounded-2xl text-fluid-sm font-black transition-all active:scale-95 cursor-pointer border-2 ${
                         !isInside
                           ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed opacity-60'
                           : 'bg-rose-600 hover:bg-rose-700 text-white border-rose-500 shadow-md active:bg-rose-800'
                       }`}
-                      title="Punch Out (Frontline safe 56px touch target)"
+                      title="Punch Out"
                     >
                       {actionLoading === worker.id ? (
                         <Loader2 className="animate-spin" size={20} />
@@ -1567,9 +1506,8 @@ export const AttendanceScreen: React.FC = () => {
                         setLeaveDurationDays(1);
                         setLeaveFieldNotes('');
                       }}
-                      disabled={isScreenLockedForWipe}
                       className="sm:col-span-1 min-h-[3.5rem] min-w-[3.5rem] flex-none flex items-center justify-center rounded-2xl text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border-2 border-slate-300 transition-colors active:scale-95 cursor-pointer shadow-xs"
-                      title="Constrained Leave / Note Entry (No typing)"
+                      title="Mark Leave"
                       aria-label={`Mark leave for ${worker.name}`}
                     >
                       <Calendar size={20} strokeWidth={2.2} className="shrink-0" />
@@ -1647,19 +1585,13 @@ export const AttendanceScreen: React.FC = () => {
               </div>
             )}
 
-            {/* HIGH FREQUENCY CONFIRMATION BUTTON: Exactly 72px height, full-width or bottom-right aligned */}
-            <div className={`w-full ${isThumbReachMode ? 'sm:w-80 sm:ml-auto' : 'sm:w-96'} relative`}>
-              {isAuditOverlayActive && (
-                <div className="absolute -top-3 right-2 bg-emerald-400 text-slate-950 font-mono font-black text-[9px] px-2 py-0.5 rounded shadow-sm z-10">
-                  72px Thumb Action
-                </div>
-              )}
-
+            {/* Quick Punch Confirmation Button */}
+            <div className="w-full sm:w-96 relative">
               {/* Single Tap Punch IN / Punch OUT Confirmation Button */}
               {!isQuickWorkerInside ? (
                 <button
                   onClick={() => handlePunch(quickWorker, 'IN')}
-                  disabled={actionLoading === quickWorker.id || isScreenLockedForWipe}
+                  disabled={actionLoading === quickWorker.id}
                   type="button"
                   aria-label="Confirm Clock IN for worker"
                   className="w-full min-h-[72px] h-[72px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white font-black text-lg sm:text-xl tracking-wide uppercase border-4 border-emerald-400 shadow-xl flex items-center justify-center gap-3 active:scale-[0.98] transition-all cursor-pointer"
@@ -1676,7 +1608,7 @@ export const AttendanceScreen: React.FC = () => {
               ) : (
                 <button
                   onClick={() => handlePunch(quickWorker, 'OUT')}
-                  disabled={actionLoading === quickWorker.id || isScreenLockedForWipe}
+                  disabled={actionLoading === quickWorker.id}
                   type="button"
                   aria-label="Confirm Clock OUT for worker"
                   className="w-full min-h-[72px] h-[72px] rounded-2xl bg-rose-600 hover:bg-rose-500 active:bg-rose-700 text-white font-black text-lg sm:text-xl tracking-wide uppercase border-4 border-rose-400 shadow-xl flex items-center justify-center gap-3 active:scale-[0.98] transition-all cursor-pointer"
@@ -1824,12 +1756,6 @@ export const AttendanceScreen: React.FC = () => {
         }}
       />
 
-      {/* AUTOMATED ACCESSIBILITY (AXE-CORE) AUDIT MODAL */}
-      <A11yAuditModal
-        isOpen={isA11yModalOpen}
-        onClose={() => setA11yModalOpen(false)}
-      />
-
       {/* EARNED WAGE ACCESS (EWA) MODAL */}
       {ewaModalWorker && profile?.tenantId && (
         <WorkerEwaModal
@@ -1844,25 +1770,52 @@ export const AttendanceScreen: React.FC = () => {
         />
       )}
 
-      {/* SHIFT-SCOPED BREADCRUMBS & FIELD ROUTE MODAL (KEY AC 6) */}
-      <ShiftRouteMapModal
-        isOpen={showShiftRouteModal}
-        onClose={() => {
-          setShowShiftRouteModal(false);
-          setSelectedWorkerForRoute(undefined);
-        }}
-        tenantId={profile?.tenantId || ''}
-        workers={workers}
-        initialWorkerId={selectedWorkerForRoute}
-      />
-
-      {/* LONE WORKER SAFETY COMMAND MODAL */}
-      <SupervisorSafetyMonitorModal
-        isOpen={showSafetyMonitorModal}
-        onClose={() => setShowSafetyMonitorModal(false)}
-        tenantId={profile?.tenantId || ''}
-        branches={settings.branches}
-      />
+      {/* MANUAL PUNCH CORRECTION MODAL (P0 + E25 IMMUTABLE AUDIT TRAIL) */}
+      {editPunchWorker && profile?.tenantId && (
+        <ManualPunchCorrectionModal
+          isOpen={Boolean(editPunchWorker)}
+          onClose={() => setEditPunchWorker(null)}
+          tenantId={profile.tenantId}
+          worker={editPunchWorker}
+          date={new Date().toISOString().split('T')[0]}
+          existingRecord={attendanceMap[editPunchWorker.id] || null}
+          orgSettings={settings}
+          actorId={profile.uid || profile.email || 'manager'}
+          actorName={profile.name || profile.email || 'Manager'}
+          actorRole={profile.activeRole || profile.role || 'MANAGER'}
+          onSaved={(result) => {
+            const w = editPunchWorker;
+            setAttendanceMap((prev) => ({
+              ...prev,
+              [w.id]: result.record,
+            }));
+            setAllAttendanceHistory((prev) => {
+              const idx = prev.findIndex(
+                (r) => r.workerId === w.id && (r.date || '').slice(0, 10) === result.record.date
+              );
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = result.record;
+                return next;
+              }
+              return [result.record, ...prev];
+            });
+            if (result.updatedWorker) {
+              setWorkers((prev) =>
+                prev.map((item) => (item.id === result.updatedWorker!.id ? result.updatedWorker! : item))
+              );
+            }
+            const leaveMsg = result.leaveCancelled ? ' Approved leave cancelled & refunded.' : '';
+            toast.success(
+              `Punch corrected for ${w.name}: ${result.record.hours.net.toFixed(1)}h net${
+                result.record.hours.overtime > 0
+                  ? ` (+${result.record.hours.overtime.toFixed(1)}h OT)`
+                  : ''
+              }.${leaveMsg} Logged to E25 audit trail.`
+            );
+          }}
+        />
+      )}
     </div>
   );
 };

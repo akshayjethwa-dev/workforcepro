@@ -5,7 +5,7 @@ import {
   ShieldCheck, Calendar, Clock, AlertTriangle,
   CheckCircle2, IndianRupee, Smartphone,
   AlertCircle, RefreshCw, Lock, Send, ShieldAlert,
-  CalendarClock, ClipboardList, WifiOff, Loader2, X
+  CalendarClock, ClipboardList, WifiOff, Loader2, X, Pencil
 } from 'lucide-react';
 import {
   WorkerAccessToken,
@@ -17,6 +17,7 @@ import {
   FnfSettlementRecord,
   ShiftConfig,
   OfflineQueueItem,
+  PunchCorrectionRequest,
 } from '../types/index';
 import {
   magicLinkService,
@@ -40,7 +41,9 @@ import { evaluateFnfDeadline } from '../services/fnfService';
 import { DeviceBoundPunchView } from './DeviceBoundPunchView';
 import { PoshComplaintForm } from './PoshComplaintForm';
 import { WorkerExpenseQuickPanel } from './WorkerExpenseQuickPanel';
+import { WorkerCorrectionRequestModal } from './WorkerCorrectionRequestModal';
 import { PayslipTemplate } from './shared/PayslipTemplate';
+import { hasMissingPunchOut, punchCorrectionService } from '../services/punchCorrectionService';
 import { formatSignedPayslipAmount, resolvePayslipCurrency } from '../utils/payslipFormatting';
 import { useToast } from '../contexts/ToastContext';
 
@@ -453,6 +456,31 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
   const toastRef = useRef(toast);
   toastRef.current = toast;
 
+  // Worker Punch Correction Request state (P0 + E2 offline queue)
+  const [correctionModalRecord, setCorrectionModalRecord] = useState<AttendanceRecord | null>(null);
+  const [workerCorrectionRequests, setWorkerCorrectionRequests] = useState<PunchCorrectionRequest[]>([]);
+
+  useEffect(() => {
+    const tenantId = tokenRecord?.tenantId;
+    const workerId = tokenRecord?.workerId;
+    if (!tenantId || !workerId) {
+      setWorkerCorrectionRequests([]);
+      return;
+    }
+    const refreshRequests = () => {
+      setWorkerCorrectionRequests(
+        punchCorrectionService.getWorkerCorrectionRequests(tenantId, workerId)
+      );
+    };
+    refreshRequests();
+    window.addEventListener('workerCorrectionRequestsUpdated', refreshRequests);
+    window.addEventListener('attendanceUpdated', refreshRequests);
+    return () => {
+      window.removeEventListener('workerCorrectionRequestsUpdated', refreshRequests);
+      window.removeEventListener('attendanceUpdated', refreshRequests);
+    };
+  }, [tokenRecord?.tenantId, tokenRecord?.workerId]);
+
   // Authoritative scopes for this verified link (never cached in localStorage)
   const allowedScopes = useMemo<CanonicalMagicLinkScope[]>(() => {
     if (!tokenRecord) return [];
@@ -499,6 +527,11 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
           .getClaimsForWorker(tenantId, workerId)
           .filter((c) => c.status === 'PENDING_LOCAL');
         localClaims.forEach((claim) => pendingIds.add(claim.id));
+
+        const localCorrections = punchCorrectionService
+          .getWorkerCorrectionRequests(tenantId, workerId)
+          .filter((r) => r.status === 'PENDING_LOCAL');
+        localCorrections.forEach((req) => pendingIds.add(req.id));
       }
 
       const nextCount = pendingIds.size;
@@ -1856,6 +1889,39 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
               embedded={true}
               onExit={onExitToLogin}
             />
+            {(() => {
+              const latestMissingOut = attendance.find((rec) => hasMissingPunchOut(rec));
+              if (!latestMissingOut) return null;
+              const existingReq = workerCorrectionRequests.find(
+                (r) => r.date === latestMissingOut.date && (r.status === 'PENDING' || r.status === 'PENDING_LOCAL')
+              );
+              return (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-bold text-amber-950">
+                      Forgot to punch out on {formatFriendlyDate(latestMissingOut.date)}?
+                    </p>
+                    <p className="text-xs text-amber-800">
+                      {existingReq
+                        ? existingReq.status === 'PENDING_LOCAL'
+                          ? 'Your correction request is saved offline and will submit when connected.'
+                          : 'Correction request sent to your manager for approval.'
+                        : 'Send your actual punch-out time to your manager for approval.'}
+                    </p>
+                  </div>
+                  {!existingReq && (
+                    <button
+                      type="button"
+                      onClick={() => setCorrectionModalRecord(latestMissingOut)}
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 shadow-xs cursor-pointer"
+                    >
+                      <Pencil size={14} />
+                      <span>Request Correction</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
         
@@ -2319,6 +2385,48 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
                     </div>
                   </div>
 
+                  {/* Missing Punch-Out Prompt Banner */}
+                  {(() => {
+                    const missingRecords = attendance.filter((rec) => hasMissingPunchOut(rec));
+                    if (missingRecords.length === 0) return null;
+                    const primaryMissing = missingRecords[0];
+                    const activeReq = workerCorrectionRequests.find(
+                      (r) =>
+                        r.date === primaryMissing.date &&
+                        (r.status === 'PENDING' || r.status === 'PENDING_LOCAL')
+                    );
+                    return (
+                      <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start gap-2.5">
+                          <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
+                          <div>
+                            <p className="text-sm font-bold text-amber-950">
+                              Missing Punch Out Detected ({missingRecords.length}{' '}
+                              {missingRecords.length === 1 ? 'day' : 'days'})
+                            </p>
+                            <p className="text-xs text-amber-800 mt-0.5">
+                              {activeReq
+                                ? activeReq.status === 'PENDING_LOCAL'
+                                  ? `Correction for ${formatFriendlyDate(primaryMissing.date)} is queued offline and will submit when online.`
+                                  : `Your correction request for ${formatFriendlyDate(primaryMissing.date)} is awaiting manager approval.`
+                                : `Forgot to punch out on ${formatFriendlyDate(primaryMissing.date)}? Request a punch correction so your hours are counted accurately.`}
+                            </p>
+                          </div>
+                        </div>
+                        {!activeReq && (
+                          <button
+                            type="button"
+                            onClick={() => setCorrectionModalRecord(primaryMissing)}
+                            className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                          >
+                            <Pencil size={14} />
+                            <span>Request Correction</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   {/* Daily Check-In & Check-Out History */}
                   <div>
                     <h2 className="text-sm font-semibold text-slate-800 mb-3">
@@ -2339,6 +2447,10 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
                         {attendance.map((rec) => {
                           const netHours = rec.hours?.net ?? 0;
                           const otHours = rec.hours?.overtime ?? 0;
+                          const missingOut = hasMissingPunchOut(rec);
+                          const latestReq = workerCorrectionRequests.find(
+                            (r) => r.date === rec.date
+                          );
                           const statusColor =
                             rec.status === 'PRESENT' || rec.status === 'HOLIDAY_WORKED'
                               ? 'text-emerald-700'
@@ -2351,48 +2463,120 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
                           return (
                             <div
                               key={rec.id || rec.date}
-                              className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 hover:bg-slate-50 transition-colors"
+                              className="p-4 flex flex-col gap-2.5 hover:bg-slate-50 transition-colors"
                             >
-                              <div>
-                                <p className="text-sm font-semibold text-slate-900">
-                                  {formatFriendlyDate(rec.date)}
-                                </p>
-                                <p className={`text-xs font-medium mt-0.5 ${statusColor}`}>
-                                  {formatAttendanceStatusLabel(rec.status)}
-                                  {rec.lateStatus?.isLate && rec.lateStatus.lateByMins > 0
-                                    ? ` · Late ${rec.lateStatus.lateByMins}m`
-                                    : ''}
-                                </p>
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                                <div>
+                                  <p className="text-sm font-semibold text-slate-900">
+                                    {formatFriendlyDate(rec.date)}
+                                  </p>
+                                  <p className={`text-xs font-medium mt-0.5 ${statusColor}`}>
+                                    {formatAttendanceStatusLabel(rec.status)}
+                                    {rec.lateStatus?.isLate && rec.lateStatus.lateByMins > 0
+                                      ? ` · Late ${rec.lateStatus.lateByMins}m`
+                                      : ''}
+                                    {missingOut ? ' · Missing Punch Out' : ''}
+                                  </p>
+                                </div>
+
+                                <div className="sm:text-right font-mono text-sm text-slate-800 tabular-nums">
+                                  {rec.timeline && rec.timeline.length > 0 ? (
+                                    <p>
+                                      {new Date(rec.timeline[0].timestamp).toLocaleTimeString([], {
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                      })}
+                                      {' – '}
+                                      {rec.timeline.length > 1 &&
+                                      rec.timeline[rec.timeline.length - 1].type === 'OUT'
+                                        ? new Date(
+                                            rec.timeline[rec.timeline.length - 1].timestamp
+                                          ).toLocaleTimeString([], {
+                                            hour: '2-digit',
+                                            minute: '2-digit',
+                                          })
+                                        : 'Missing Out'}
+                                    </p>
+                                  ) : rec.checkIn ? (
+                                    <p>
+                                      {rec.checkIn}
+                                      {rec.checkOut ? ` – ${rec.checkOut}` : ' – Missing Out'}
+                                    </p>
+                                  ) : (
+                                    <p className="text-xs font-sans text-slate-400">
+                                      No check-in times
+                                    </p>
+                                  )}
+                                  <p className="text-xs font-sans text-slate-500 mt-0.5 tabular-nums">
+                                    {netHours} hrs worked
+                                    {otHours > 0 ? ` · +${otHours}h overtime` : ''}
+                                  </p>
+                                </div>
                               </div>
 
-                              <div className="sm:text-right font-mono text-sm text-slate-800 tabular-nums">
-                                {rec.timeline && rec.timeline.length > 0 ? (
-                                  <p>
-                                    {new Date(rec.timeline[0].timestamp).toLocaleTimeString([], {
-                                      hour: '2-digit',
-                                      minute: '2-digit',
-                                    })}
-                                    {' – '}
-                                    {rec.timeline.length > 1
-                                      ? new Date(rec.timeline[rec.timeline.length - 1].timestamp).toLocaleTimeString([], {
-                                          hour: '2-digit',
-                                          minute: '2-digit',
-                                        })
-                                      : 'Checked In'}
-                                  </p>
-                                ) : rec.checkIn ? (
-                                  <p>
-                                    {rec.checkIn}
-                                    {rec.checkOut ? ` – ${rec.checkOut}` : ' – Checked In'}
-                                  </p>
-                                ) : (
-                                  <p className="text-xs font-sans text-slate-400">No check-in times</p>
-                                )}
-                                <p className="text-xs font-sans text-slate-500 mt-0.5 tabular-nums">
-                                  {netHours} hrs worked
-                                  {otHours > 0 ? ` · +${otHours}h overtime` : ''}
-                                </p>
-                              </div>
+                              {(missingOut || latestReq) && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                                  {latestReq ? (
+                                    <span
+                                      className={`text-xs font-semibold inline-flex items-center gap-1.5 ${
+                                        latestReq.status === 'PENDING_LOCAL'
+                                          ? 'text-amber-700'
+                                          : latestReq.status === 'PENDING'
+                                          ? 'text-blue-700'
+                                          : latestReq.status === 'APPROVED'
+                                          ? 'text-emerald-700'
+                                          : 'text-rose-700'
+                                      }`}
+                                    >
+                                      {latestReq.status === 'PENDING_LOCAL' && (
+                                        <>
+                                          <WifiOff size={13} />
+                                          <span>Correction Queued Offline — will send when online</span>
+                                        </>
+                                      )}
+                                      {latestReq.status === 'PENDING' && (
+                                        <>
+                                          <Clock size={13} />
+                                          <span>Correction Requested — awaiting manager approval</span>
+                                        </>
+                                      )}
+                                      {latestReq.status === 'APPROVED' && (
+                                        <>
+                                          <CheckCircle2 size={13} />
+                                          <span>Punch Correction Approved</span>
+                                        </>
+                                      )}
+                                      {latestReq.status === 'REJECTED' && (
+                                        <>
+                                          <AlertCircle size={13} />
+                                          <span>
+                                            Correction Rejected
+                                            {latestReq.resolutionNotes
+                                              ? ` (${latestReq.resolutionNotes})`
+                                              : ''}
+                                          </span>
+                                        </>
+                                      )}
+                                    </span>
+                                  ) : (
+                                    <span className="text-xs text-amber-800 font-medium">
+                                      Forgot to punch out?
+                                    </span>
+                                  )}
+
+                                  {missingOut &&
+                                    (!latestReq || latestReq.status === 'REJECTED') && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setCorrectionModalRecord(rec)}
+                                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                                      >
+                                        <Pencil size={13} />
+                                        <span>Request Correction</span>
+                                      </button>
+                                    )}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -2418,6 +2602,34 @@ export const WorkerMagicLinkPortalView: React.FC<Props> = ({ token, requestedRou
           Need a new link? Ask your manager.
         </p>
       </footer>
+
+      {/* WORKER PUNCH CORRECTION REQUEST MODAL (E3 INBOX + E2 OFFLINE QUEUE) */}
+      {tokenRecord && worker && (
+        <WorkerCorrectionRequestModal
+          isOpen={Boolean(correctionModalRecord)}
+          onClose={() => setCorrectionModalRecord(null)}
+          tenantId={tokenRecord.tenantId}
+          branchId={worker.branchId}
+          workerId={tokenRecord.workerId}
+          workerName={worker.name || tokenRecord.workerName}
+          workerPhone={worker.phone}
+          workerDesignation={worker.designation}
+          record={correctionModalRecord}
+          onSubmitted={({ request, queuedOffline }) => {
+            setWorkerCorrectionRequests((prev) => [
+              request,
+              ...prev.filter((r) => r.id !== request.id),
+            ]);
+            if (queuedOffline) {
+              toast.info(
+                'Request saved offline. It will automatically route to your manager when you are back online.'
+              );
+            } else {
+              toast.success('Correction request sent to your manager’s Action Inbox.');
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -1,5 +1,6 @@
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { auth, app } from '../lib/firebase';
+import { tenantSecurityService } from './tenantSecurityService';
 import {
   INDIAN_STATES,
   OneNumberSalaryCalculation,
@@ -74,10 +75,93 @@ export const FIFTY_PERCENT_RULE_WARNING =
 export const PF_STATUTORY_CEILING = 15000;
 
 export const ONE_NUMBER_MIN_WAGE_WARNING =
-  'This is below the state minimum wage. Please increase the salary.';
+  'This is below the state minimum wage. You may raise the salary or confirm an override with a reason.';
 
 export const PF_LIABILITY_SHIFT_STATEMENT =
   'I understand this may violate PF compliance.';
+
+export const MINIMUM_WAGE_OVERRIDE_STATEMENT =
+  'I understand this may violate labor laws. Proceed anyway.';
+
+export const MINIMUM_WAGE_PF_ESI_IMPACT_WARNING =
+  'PF/ESI Impact: Overriding minimum wage may affect EPF (12% qualifying wage floor) and ESI statutory calculations and compliance audits later.';
+
+export const MINIMUM_WAGE_OVERRIDE_REASON_PRESETS = [
+  'Trainee stipend',
+  'Apprentice',
+  'Local wage agreement',
+  'Part-time / Reduced hours',
+] as const;
+
+export function formatMinimumWageSoftWarning(
+  salaryMonthly: number,
+  state: string,
+  minWageMonthly: number
+): string {
+  return `⚠️ This salary (₹${Math.round(salaryMonthly).toLocaleString('en-IN')}) is below the ${state} minimum wage (₹${Math.round(minWageMonthly).toLocaleString('en-IN')}).`;
+}
+
+export function hasValidMinimumWageOverride(wageConfig?: Partial<WageConfig> | null): boolean {
+  return Boolean(
+    wageConfig?.minimumWageOverride?.acknowledged &&
+      wageConfig?.minimumWageOverride?.reason?.trim()
+  );
+}
+
+export interface MinimumWageOverrideAuditParams {
+  tenantId: string;
+  userId: string;
+  userEmail: string;
+  userRole: string;
+  workerId?: string;
+  workerName?: string;
+  wageType: 'MONTHLY' | 'DAILY';
+  enteredAmount: number;
+  monthlyEquivalent: number;
+  dailyMultiplier?: 26 | 30;
+  state: string;
+  wageZone?: string;
+  statutoryMinimumWageMonthly: number;
+  overrideReason: string;
+  source: 'ADD_WORKER' | 'EDIT_WORKER' | 'WAGE_EDITOR_MODAL';
+}
+
+export async function logMinimumWageComplianceOverride(
+  params: MinimumWageOverrideAuditParams
+): Promise<void> {
+  const shortfall = Math.max(
+    0,
+    Math.round(params.statutoryMinimumWageMonthly - params.monthlyEquivalent)
+  );
+  await tenantSecurityService.logTenantAccess({
+    tenantId: params.tenantId,
+    userId: params.userId,
+    userEmail: params.userEmail,
+    userRole: params.userRole,
+    action: 'COMPLIANCE_OVERRIDE',
+    resource: params.workerId ? `workers/${params.workerId}/wageConfig` : 'workers/wageConfig',
+    status: 'SUCCESS',
+    details: {
+      overrideType: 'MINIMUM_WAGE_OVERRIDE',
+      source: params.source,
+      workerId: params.workerId || 'NEW_WORKER',
+      workerName: params.workerName || 'Unnamed Worker',
+      wageType: params.wageType,
+      enteredAmount: params.enteredAmount,
+      monthlyEquivalent: params.monthlyEquivalent,
+      ...(params.wageType === 'DAILY'
+        ? { dailyMultiplier: params.dailyMultiplier || 26 }
+        : {}),
+      state: params.state,
+      wageZone: params.wageZone,
+      statutoryMinimumWageMonthly: params.statutoryMinimumWageMonthly,
+      shortfallMonthly: shortfall,
+      reason: params.overrideReason.trim(),
+      acknowledgementStatement: MINIMUM_WAGE_OVERRIDE_STATEMENT,
+      pfEsiImpactWarningShown: true,
+    },
+  });
+}
 
 export interface OneNumberSalaryOptions {
   state?: string;
@@ -150,6 +234,10 @@ export function calculateOneNumberSalaryBreakdown(
     employerEpfMonthly + employerEpsMonthly + employerEdliMonthly + employerAdminMonthly;
   const estimatedGratuityMonthly = Math.round((basic * 15) / 26 / 12);
 
+  const softWarning = isBelowMinimumWage
+    ? formatMinimumWageSoftWarning(monthlySalary, minWage.state, minWage.monthlyFloor)
+    : undefined;
+
   return {
     monthlySalary,
     basic,
@@ -166,7 +254,10 @@ export function calculateOneNumberSalaryBreakdown(
     notificationDate: minWage.notificationDate,
     isBelowMinimumWage,
     minimumWageShortfall,
-    minimumWageWarning: isBelowMinimumWage ? ONE_NUMBER_MIN_WAGE_WARNING : undefined,
+    minimumWageWarning: softWarning,
+    softWarning,
+    pfEsiImpactWarning: isBelowMinimumWage ? MINIMUM_WAGE_PF_ESI_IMPACT_WARNING : undefined,
+    requiresMinimumWageOverride: isBelowMinimumWage,
     pfStatutoryCeiling: PF_STATUTORY_CEILING,
     pfQualifyingWage,
     isPfCappedAtCeiling,
@@ -178,7 +269,7 @@ export function calculateOneNumberSalaryBreakdown(
     employerAdminMonthly,
     employerPfTotalMonthly,
     estimatedGratuityMonthly,
-    canSave: monthlySalary > 0 && !isBelowMinimumWage,
+    canSave: monthlySalary > 0,
   };
 }
 
@@ -250,13 +341,27 @@ export async function validateOneNumberSalaryOnServer(
       });
       const data = response.data as Partial<OneNumberSalaryCalculation> | undefined;
       if (data && typeof data.basic === 'number' && typeof data.pfQualifyingWage === 'number') {
-        return { ...localCalc, ...data };
+        const mergedBelow = Boolean(data.isBelowMinimumWage ?? localCalc.isBelowMinimumWage);
+        const mergedSoftWarning = mergedBelow
+          ? formatMinimumWageSoftWarning(
+              data.monthlySalary ?? localCalc.monthlySalary,
+              data.state ?? localCalc.state,
+              data.stateMinimumWageMonthly ?? localCalc.stateMinimumWageMonthly
+            )
+          : undefined;
+        return {
+          ...localCalc,
+          ...data,
+          softWarning: mergedSoftWarning,
+          minimumWageWarning: mergedSoftWarning,
+          pfEsiImpactWarning: mergedBelow ? MINIMUM_WAGE_PF_ESI_IMPACT_WARNING : undefined,
+          requiresMinimumWageOverride: mergedBelow,
+          canSave: (data.monthlySalary ?? localCalc.monthlySalary) > 0,
+        };
       }
     } catch (err: any) {
-      // If backend explicitly rejected for minimum wage violation, rethrow so caller blocks save
-      if (err?.code === 'functions/failed-precondition' || String(err?.message || '').includes('minimum wage')) {
-        throw new Error(ONE_NUMBER_MIN_WAGE_WARNING);
-      }
+      // Soft-warning mode: if backend still returns failed-precondition for minimum wage,
+      // fall back to localCalc so the Admin can proceed via the audited COMPLIANCE_OVERRIDE flow.
       console.warn('[OneNumberSalary] Cloud Function fallback to deterministic engine:', err);
     }
   }
@@ -518,36 +623,74 @@ export function validateWorkerWageStructure(
     ? Math.round(estimatedAdditionalGratuityAnnual / 12)
     : 0;
 
-  // State Statutory Minimum Wage Check
-  // For One-Number auto-split salaries (50% Basic / 20% HRA / 30% Allowances), compare total monthly salary
-  // against the applicable state statutory minimum wage floor; for custom manual breakdowns, compare Basic Pay.
-  // Probation employees are strictly NOT exempt from minimum wage enforcement.
+  // State Statutory Minimum Wage Check (Soft Warning with Audited Override)
+  // - Daily Wage Workers: always convert daily rate to monthly equivalent (dailyRate * dailyMultiplier, default 26)
+  //   before comparing to the state minimum wage (e.g., ₹400/day × 26 = ₹10,400/mo vs ₹13,500/mo).
+  // - Monthly Workers (One-Number or Custom Breakdown): compare total monthly salary against the state minimum wage floor.
+  // Probation employees are strictly NOT exempt from minimum wage warnings.
   const isOnProbation = Boolean(worker.isOnProbation);
   const probationExemptionBlockedNote = isOnProbation
     ? 'Employee is on probation — statutory minimum wage applies without exemption.'
     : undefined;
 
-  const usesMonthlyTotalMinWageFloor =
-    wageType === 'MONTHLY' &&
-    (activeWageConfig?.salaryInputMode === 'ONE_NUMBER' ||
-      activeWageConfig?.salaryInputMode === 'CUSTOM_BREAKDOWN');
-  const minWageComparableAmount = usesMonthlyTotalMinWageFloor ? totalRemuneration : basicPay;
-  const isMinimumWageViolation = totalRemuneration > 0 && minWageComparableAmount < monthlyFloor;
-  const minimumWageGap = isMinimumWageViolation ? round2(monthlyFloor - minWageComparableAmount) : 0;
+  const dailyDb = activeWageConfig?.dailyBreakdown;
+  const hasDailyBreakdown = Boolean(
+    dailyDb &&
+      (dailyDb.basic || 0) +
+        (dailyDb.da || 0) +
+        (dailyDb.retainingAllowance || 0) +
+        (dailyDb.hra || 0) +
+        (dailyDb.travel || 0) +
+        (dailyDb.medical || 0) +
+        (dailyDb.others || 0) >
+        0
+  );
+
+  const dailyRateEntered =
+    wageType === 'DAILY'
+      ? hasDailyBreakdown
+        ? round2(totalRemuneration / dailyMultiplier)
+        : round2(activeWageConfig?.amount || worker.dailyWage || 0)
+      : undefined;
+
+  const minWageComparableAmount =
+    wageType === 'DAILY'
+      ? round2((dailyRateEntered || 0) * dailyMultiplier)
+      : totalRemuneration;
+
+  const isMinimumWageViolation =
+    minWageComparableAmount > 0 && minWageComparableAmount < monthlyFloor;
+  const minimumWageGap = isMinimumWageViolation
+    ? round2(monthlyFloor - minWageComparableAmount)
+    : 0;
+
+  const isMinimumWageOverridden =
+    isMinimumWageViolation && hasValidMinimumWageOverride(activeWageConfig);
+  const minimumWageOverrideReason = isMinimumWageOverridden
+    ? activeWageConfig?.minimumWageOverride?.reason?.trim()
+    : undefined;
 
   const complianceFlags: WageComplianceFlag[] = [];
   if (isFiftyPercentNonCompliant) complianceFlags.push('NON_COMPLIANT');
   if (isMinimumWageViolation) complianceFlags.push('MINIMUM_WAGE_VIOLATION');
 
   const warningMessage = isFiftyPercentNonCompliant ? FIFTY_PERCENT_RULE_WARNING : undefined;
+  const softWarning = isMinimumWageViolation
+    ? formatMinimumWageSoftWarning(minWageComparableAmount, activeState, monthlyFloor)
+    : undefined;
+  const pfEsiImpactWarning = isMinimumWageViolation
+    ? MINIMUM_WAGE_PF_ESI_IMPACT_WARNING
+    : undefined;
   const revisionTag = minWageResolved.midMonthRevisionInfo?.isRevisedInMonth
     ? ` [Pro-rated mid-month revision eff. ${minWageResolved.midMonthRevisionInfo.revisionDate}: ${minWageResolved.midMonthRevisionInfo.daysAtPreviousRate}d @ ₹${minWageResolved.midMonthRevisionInfo.previousMonthlyFloor.toLocaleString('en-IN')} + ${minWageResolved.midMonthRevisionInfo.daysAtRevisedRate}d @ ₹${minWageResolved.midMonthRevisionInfo.revisedMonthlyFloor.toLocaleString('en-IN')}]`
     : '';
   const probationTag = isOnProbation ? ' (Probation active — no exemption)' : '';
+  const dailyBreakdownTag =
+    wageType === 'DAILY' && dailyRateEntered
+      ? ` (₹${dailyRateEntered.toLocaleString('en-IN')}/day × ${dailyMultiplier} days = ₹${minWageComparableAmount.toLocaleString('en-IN')}/mo)`
+      : '';
   const minimumWageWarning = isMinimumWageViolation
-    ? usesMonthlyTotalMinWageFloor
-      ? `${ONE_NUMBER_MIN_WAGE_WARNING} (Monthly Salary ₹${totalRemuneration.toLocaleString('en-IN')}/mo is below ${activeState} · ${minWageResolved.zone} floor of ₹${monthlyFloor.toLocaleString('en-IN')}/mo).`
-      : `MINIMUM_WAGE_VIOLATION: Basic Pay (₹${basicPay.toLocaleString('en-IN')}/mo) is below ${activeState} · ${minWageResolved.zone} (${scheduledEmployment}, ${SKILL_LEVEL_LABELS[skillCategory]}) floor of ₹${monthlyFloor.toLocaleString('en-IN')}/mo. Shortfall: ₹${minimumWageGap.toLocaleString('en-IN')}/mo · Notification Date: ${minWageResolved.notificationDate}.${revisionTag}${probationTag}`
+    ? `${softWarning}${dailyBreakdownTag} Shortfall: ₹${minimumWageGap.toLocaleString('en-IN')}/mo · ${activeState} (${minWageResolved.zone}, ${SKILL_LEVEL_LABELS[skillCategory]}) · Notification Date: ${minWageResolved.notificationDate}.${revisionTag}${probationTag}`
     : undefined;
 
   return {
@@ -556,6 +699,7 @@ export function validateWorkerWageStructure(
     workerCategory: worker.category,
     wageType,
     dailyMultiplier: wageType === 'DAILY' ? dailyMultiplier : undefined,
+    dailyRateEntered,
     state: activeState,
     wageZone: minWageResolved.zone,
     scheduledEmployment,
@@ -599,8 +743,13 @@ export function validateWorkerWageStructure(
     statutoryMinimumWageDaily: dailyFloor,
     isMinimumWageViolation,
     minimumWageGap,
+    minimumWageComparableMonthly: minWageComparableAmount,
     minimumWageWarning,
-    blockingErrorCode: isMinimumWageViolation ? 'MINIMUM_WAGE_VIOLATION' : undefined,
+    softWarning,
+    pfEsiImpactWarning,
+    isMinimumWageOverridden,
+    minimumWageOverrideReason,
+    blockingErrorCode: undefined,
     complianceFlags,
     hasAnyViolation: isFiftyPercentNonCompliant || isMinimumWageViolation,
     verificationSource: options.verificationSource || 'CLIENT_ENGINE',
@@ -866,20 +1015,46 @@ export async function runServerPrePayrollValidation(
       });
       const data = response.data as any;
       if (data && Array.isArray(data.allResults)) {
-        const minWageWorkers: WageStructureAuditResult[] =
-          data.blockingMinimumWageWorkers ||
-          data.allResults.filter((r: WageStructureAuditResult) => r.isMinimumWageViolation);
-        const isBlocked = minWageWorkers.length > 0;
+        const workerById = new Map(workers.map((w) => [w.id, w]));
+        const normalizedResults: WageStructureAuditResult[] = data.allResults.map(
+          (r: WageStructureAuditResult) => {
+            const matchedWorker = r.workerId ? workerById.get(r.workerId) : undefined;
+            const overridden =
+              r.isMinimumWageViolation && hasValidMinimumWageOverride(matchedWorker?.wageConfig);
+            const comparable = r.minimumWageComparableMonthly ?? r.totalRemuneration ?? r.basicPay;
+            const softWarn = r.isMinimumWageViolation
+              ? formatMinimumWageSoftWarning(comparable, r.state, r.statutoryMinimumWageMonthly)
+              : undefined;
+            return {
+              ...r,
+              softWarning: softWarn,
+              pfEsiImpactWarning: r.isMinimumWageViolation
+                ? MINIMUM_WAGE_PF_ESI_IMPACT_WARNING
+                : undefined,
+              isMinimumWageOverridden: overridden,
+              minimumWageOverrideReason: overridden
+                ? matchedWorker?.wageConfig?.minimumWageOverride?.reason?.trim()
+                : undefined,
+              blockingErrorCode: undefined,
+            };
+          }
+        );
+        const minWageWorkers = normalizedResults.filter((r) => r.isMinimumWageViolation);
+        const unoverriddenMinWageWorkers = minWageWorkers.filter((r) => !r.isMinimumWageOverridden);
+        const softWarningText =
+          minWageWorkers.length > 0
+            ? `⚠️ ${minWageWorkers.length} employee(s) are below the applicable state minimum wage floor (${minWageWorkers.length - unoverriddenMinWageWorkers.length} with logged compliance override).`
+            : undefined;
         return {
           ...data,
-          isPayrollBlocked: isBlocked,
-          blockingErrorCode: isBlocked ? 'MINIMUM_WAGE_VIOLATION' : undefined,
-          blockingReason:
-            data.blockingReason ||
-            (isBlocked
-              ? `MINIMUM_WAGE_VIOLATION: ${minWageWorkers.length} employee(s) have Basic Pay below applicable state minimum wage.`
-              : undefined),
-          blockingMinimumWageWorkers: minWageWorkers,
+          allResults: normalizedResults,
+          flaggedWorkers: normalizedResults.filter((r) => r.hasAnyViolation),
+          isPayrollBlocked: false,
+          blockingErrorCode: undefined,
+          blockingReason: undefined,
+          softWarning: softWarningText,
+          blockingMinimumWageWorkers: unoverriddenMinWageWorkers,
+          minimumWageSoftWarningWorkers: minWageWorkers,
           verificationSource: 'CLOUD_FUNCTION',
         } as PayrollServerValidationResult;
       }
@@ -896,8 +1071,14 @@ export async function runServerPrePayrollValidation(
     'CLIENT_ENGINE'
   );
   const flaggedWorkers = report.results.filter((r) => r.hasAnyViolation);
-  const blockingMinimumWageWorkers = report.results.filter((r) => r.isMinimumWageViolation);
-  const isPayrollBlocked = blockingMinimumWageWorkers.length > 0;
+  const minimumWageSoftWarningWorkers = report.results.filter((r) => r.isMinimumWageViolation);
+  const unoverriddenMinWageWorkers = minimumWageSoftWarningWorkers.filter(
+    (r) => !r.isMinimumWageOverridden
+  );
+  const softWarningText =
+    minimumWageSoftWarningWorkers.length > 0
+      ? `⚠️ ${minimumWageSoftWarningWorkers.length} employee(s) are below the applicable state minimum wage floor (${minimumWageSoftWarningWorkers.length - unoverriddenMinWageWorkers.length} with logged compliance override).`
+      : undefined;
 
   return {
     tenantId,
@@ -905,16 +1086,16 @@ export async function runServerPrePayrollValidation(
     validatedAt: new Date().toISOString(),
     verificationSource: 'CLIENT_ENGINE',
     hasFlaggedWorkers: flaggedWorkers.length > 0,
-    isPayrollBlocked,
-    blockingErrorCode: isPayrollBlocked ? 'MINIMUM_WAGE_VIOLATION' : undefined,
-    blockingReason: isPayrollBlocked
-      ? `MINIMUM_WAGE_VIOLATION: Payroll blocked for ${blockingMinimumWageWorkers.length} employee(s) whose Basic Pay falls below the applicable state minimum wage floor.`
-      : undefined,
+    isPayrollBlocked: false,
+    blockingErrorCode: undefined,
+    blockingReason: undefined,
+    softWarning: softWarningText,
     nonCompliantCount: report.nonCompliantCount,
     minimumWageViolationCount: report.minimumWageViolationCount,
     totalGapAmount: report.totalComplianceGapMonthly,
     flaggedWorkers,
-    blockingMinimumWageWorkers,
+    blockingMinimumWageWorkers: unoverriddenMinWageWorkers,
+    minimumWageSoftWarningWorkers,
     allResults: report.results,
   };
 }

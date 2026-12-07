@@ -3,15 +3,16 @@ import {
   Inbox, CheckCircle2, XCircle, AlertTriangle, Clock, MapPin, 
   IndianRupee, ShieldAlert, Filter, RefreshCw, 
   ChevronRight, Sparkles, UserCheck, Eye, X, FileCheck,
-  Calendar, ShieldCheck, ArrowUpRight, Smartphone, Navigation, Cpu, Shield, Receipt
+  Calendar, ShieldCheck, ArrowUpRight, Smartphone, Navigation, Cpu, Shield, Receipt, Pencil
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import { 
   InboxItem, InboxActionType, InboxUrgency, 
-  InboxAuditEntry, ScreenName, ExpenseRejectionReason
+  InboxAuditEntry, ScreenName, ExpenseRejectionReason, PunchCorrectionAuditEntry
 } from '../types/index';
 import { inboxService, ManagerDelegation } from '../services/inboxService';
+import { formatDisplayTime, punchCorrectionService } from '../services/punchCorrectionService';
 import { dbService } from '../services/db';
 import {
   formatPaiseAsRupees,
@@ -49,6 +50,7 @@ export const InboxScreen: React.FC<Props> = ({ onNavigate }) => {
   const [pendingItems, setPendingItems] = useState<InboxItem[]>([]);
   const [doneItems, setDoneItems] = useState<InboxItem[]>([]);
   const [auditTrail, setAuditTrail] = useState<InboxAuditEntry[]>([]);
+  const [punchCorrectionAudits, setPunchCorrectionAudits] = useState<PunchCorrectionAuditEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
 
@@ -92,6 +94,14 @@ export const InboxScreen: React.FC<Props> = ({ onNavigate }) => {
       setDoneItems(done);
       setTeamManagers(team || []);
       setAuditTrail(inboxService.getAuditTrail(profile.tenantId));
+      setPunchCorrectionAudits(
+        punchCorrectionService.getE25AuditEntries(profile.tenantId, {
+          branchId:
+            (profile.activeRole || profile.role) === 'MANAGER' && profile.branchId
+              ? profile.branchId
+              : undefined,
+        })
+      );
       setDelegations(inboxService.getDelegations(profile.tenantId));
     } catch (e) {
       console.error(e);
@@ -103,12 +113,16 @@ export const InboxScreen: React.FC<Props> = ({ onNavigate }) => {
 
   useEffect(() => {
     loadData();
-    const onClaimsChanged = () => {
+    const onInboxDataChanged = () => {
       void loadData();
     };
-    window.addEventListener('expenseClaimsChanged', onClaimsChanged);
+    window.addEventListener('expenseClaimsChanged', onInboxDataChanged);
+    window.addEventListener('workerCorrectionRequestsUpdated', onInboxDataChanged);
+    window.addEventListener('punchCorrectionAuditUpdated', onInboxDataChanged);
     return () => {
-      window.removeEventListener('expenseClaimsChanged', onClaimsChanged);
+      window.removeEventListener('expenseClaimsChanged', onInboxDataChanged);
+      window.removeEventListener('workerCorrectionRequestsUpdated', onInboxDataChanged);
+      window.removeEventListener('punchCorrectionAuditUpdated', onInboxDataChanged);
     };
   }, [profile?.tenantId, profile?.uid, profile?.role]);
 
@@ -338,6 +352,8 @@ export const InboxScreen: React.FC<Props> = ({ onNavigate }) => {
         return { label: 'Expense Claim', icon: Receipt, color: 'text-teal-700 bg-teal-50 border-teal-200' };
       case 'ATTENDANCE_EXCEPTION':
         return { label: 'Attendance Alert', icon: AlertTriangle, color: 'text-amber-700 bg-amber-50 border-amber-200' };
+      case 'PUNCH_CORRECTION':
+        return { label: 'Punch Correction', icon: Pencil, color: 'text-blue-700 bg-blue-50 border-blue-200' };
       case 'OVERTIME_APPROVAL':
         return { label: 'Overtime Approval', icon: Clock, color: 'text-indigo-700 bg-indigo-50 border-indigo-200' };
       case 'CONFLICT_RESOLUTION':
@@ -535,6 +551,7 @@ export const InboxScreen: React.FC<Props> = ({ onNavigate }) => {
                 </span>
                 {[
                   { id: 'ALL', label: 'All' },
+                  { id: 'PUNCH_CORRECTION', label: 'Punch Corrections' },
                   { id: 'ATTENDANCE_EXCEPTION', label: 'Attendance' },
                   { id: 'OVERTIME_APPROVAL', label: 'Overtime' },
                   { id: 'EXPENSE_APPROVAL', label: 'Expenses' },
@@ -890,6 +907,50 @@ export const InboxScreen: React.FC<Props> = ({ onNavigate }) => {
                               </div>
                             )}
 
+                            {/* Punch Correction Request Details Card */}
+                            {item.actionType === 'PUNCH_CORRECTION' && item.details?.punchCorrection && (
+                              <div className="mb-3 p-3 rounded-xl bg-blue-50/80 border border-blue-200 space-y-2 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-bold text-blue-950">
+                                    Shift Date: <span className="font-mono">{item.details.punchCorrection.date}</span>
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-white border border-blue-200 text-blue-800 font-semibold">
+                                    Reason: {item.details.punchCorrection.reason}
+                                  </span>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  <div className="p-2 rounded-lg bg-white border border-blue-100">
+                                    <span className="text-[10px] font-bold uppercase text-slate-500 block">
+                                      Original Recorded
+                                    </span>
+                                    <span className="font-mono font-bold text-slate-700">
+                                      In: {formatDisplayTime(item.details.punchCorrection.originalInTime)} · Out:{' '}
+                                      {item.details.punchCorrection.originalOutTime
+                                        ? formatDisplayTime(item.details.punchCorrection.originalOutTime)
+                                        : 'Missing'}
+                                    </span>
+                                  </div>
+                                  <div className="p-2 rounded-lg bg-white border border-blue-200">
+                                    <span className="text-[10px] font-bold uppercase text-blue-600 block">
+                                      Worker Requested
+                                    </span>
+                                    <span className="font-mono font-bold text-blue-900">
+                                      In: {formatDisplayTime(item.details.punchCorrection.requestedInTime)} · Out:{' '}
+                                      {formatDisplayTime(item.details.punchCorrection.requestedOutTime)}
+                                    </span>
+                                  </div>
+                                </div>
+                                {item.details.punchCorrection.notes && (
+                                  <p className="text-[11px] text-slate-700">
+                                    <strong>Worker Note:</strong> {item.details.punchCorrection.notes}
+                                  </p>
+                                )}
+                                <p className="text-[11px] text-blue-800 font-medium">
+                                  Approving recalculates hours, Overtime &amp; 50% Wage Rule payroll inputs and writes to the immutable E25 audit trail.
+                                </p>
+                              </div>
+                            )}
+
                             {/* Worker Identity + Role-Gated "View technical details" Link (CA / Super Admin only) */}
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-fluid-xs text-slate-500 font-medium min-w-0">
                               <span className="flex items-center gap-1.5 text-slate-800 font-bold min-w-0 max-w-full">
@@ -1074,6 +1135,84 @@ export const InboxScreen: React.FC<Props> = ({ onNavigate }) => {
                 ))}
               </div>
             )}
+
+            {/* E25 IMMUTABLE MANUAL PUNCH CORRECTION AUDIT TRAIL */}
+            <div className="p-4 bg-white border border-slate-200 rounded-2xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                    <ShieldCheck size={17} className="text-blue-600" />
+                    <span>Manual Punch Correction Immutable Audit Trail (E25)</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Tamper-proof log of every manager edit and approved worker punch correction with actorId, originalTime, newTime, and reason.
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-mono font-bold">
+                  {punchCorrectionAudits.length} {punchCorrectionAudits.length === 1 ? 'record' : 'records'}
+                </span>
+              </div>
+
+              {punchCorrectionAudits.length === 0 ? (
+                <div className="p-8 text-center bg-slate-50 border border-slate-100 rounded-xl">
+                  <p className="text-xs font-semibold text-slate-500">
+                    No manual punch corrections have been logged yet.
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
+                  {punchCorrectionAudits.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50 transition-colors"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center flex-wrap gap-2">
+                          <span className="px-2 py-0.5 text-[10px] font-black uppercase rounded bg-blue-100 text-blue-800">
+                            {entry.source === 'WORKER_REQUEST_APPROVED'
+                              ? 'Worker Request Approved'
+                              : 'Manager Manual Edit'}
+                          </span>
+                          <span className="text-xs font-bold text-slate-900">
+                            {entry.workerName}
+                          </span>
+                          <span className="text-xs font-mono text-slate-500">
+                            {entry.date}
+                          </span>
+                          {entry.leaveCancelled && (
+                            <span className="px-2 py-0.5 text-[10px] font-black uppercase rounded bg-amber-100 text-amber-900 border border-amber-300">
+                              Leave Cancelled
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs font-mono text-slate-700">
+                          <span className="text-slate-500">{entry.originalTime}</span>
+                          {' → '}
+                          <span className="font-bold text-blue-800">{entry.newTime}</span>
+                          <span className="text-slate-500 ml-2">
+                            ({entry.previousNetHours}h → {entry.newNetHours}h net
+                            {entry.newOvertimeHours > 0 ? `, +${entry.newOvertimeHours}h OT` : ''})
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-600">
+                          <strong>Reason:</strong> {entry.reason}
+                          {entry.notes ? ` · ${entry.notes}` : ''}
+                        </div>
+                      </div>
+                      <div className="sm:text-right shrink-0 text-xs">
+                        <div className="font-bold text-slate-800">{entry.actorName}</div>
+                        <div className="text-[11px] font-mono text-slate-500">
+                          actorId: {entry.actorId}
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          {new Date(entry.createdAt).toLocaleString()}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

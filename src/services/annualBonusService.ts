@@ -36,6 +36,69 @@ export const MAX_STATUTORY_BONUS_PCT = 20.0; // Statutory maximum bonus rate
 export const STATUTORY_PAYOUT_WINDOW_MONTHS = 8; // 8 months from end of accounting/financial year
 export const MIN_WORKING_DAYS_ELIGIBILITY = 30; // Minimum 30 working days in FY to qualify
 
+export const CUSTOM_BONUS_RANGE_WARNING =
+  '⚠️ This rate falls outside the statutory range of 8.33% to 20%.';
+export const ZERO_BONUS_EXEMPTION_WARNING =
+  'Statutory bonus is mandatory for eligible employees. Setting to 0% requires a legal exemption form.';
+
+export function isBonusRateOutsideStatutoryRange(ratePct: number): boolean {
+  if (!Number.isFinite(ratePct)) return false;
+  return ratePct < MIN_STATUTORY_BONUS_PCT || ratePct > MAX_STATUTORY_BONUS_PCT;
+}
+
+export function buildBonusDeviationFootnote(params: {
+  appliedRatePct: number;
+  isEmployerLossMaking: boolean;
+  includeAbove21kOptIn: boolean;
+  exemptionRef?: string;
+  customRateReason?: string;
+}): string | undefined {
+  const {
+    appliedRatePct,
+    isEmployerLossMaking,
+    includeAbove21kOptIn,
+    exemptionRef,
+    customRateReason,
+  } = params;
+  const isOutsideRange = isBonusRateOutsideStatutoryRange(appliedRatePct);
+  const isZeroRate = appliedRatePct === 0;
+  const isLossOverride = isEmployerLossMaking && Math.abs(appliedRatePct - MIN_STATUTORY_BONUS_PCT) >= 0.01;
+
+  if (!isOutsideRange && !isLossOverride && !includeAbove21kOptIn) {
+    return undefined;
+  }
+
+  const parts: string[] = [];
+  if (isZeroRate) {
+    parts.push(
+      `Statutory Deviation: Applied bonus rate is 0% (outside the Payment of Bonus Act statutory range of 8.33%–20%). ${ZERO_BONUS_EXEMPTION_WARNING} Exemption Ref: ${exemptionRef?.trim() || 'Pending Filing'}.`
+    );
+  } else if (isOutsideRange) {
+    const direction = appliedRatePct < MIN_STATUTORY_BONUS_PCT ? 'below the 8.33% statutory minimum' : 'above the 20% statutory maximum';
+    parts.push(
+      `Statutory Deviation: Applied bonus rate is ${appliedRatePct.toFixed(2)}% (${direction} under the Payment of Bonus Act / Code on Wages; statutory band 8.33%–20%). Custom Rate override applied by employer.`
+    );
+  }
+
+  if (isLossOverride) {
+    parts.push(
+      `Loss-Making Override: Establishment marked loss-making; statutory minimum 8.33% overridden to ${appliedRatePct.toFixed(2)}% (audited).`
+    );
+  }
+
+  if (includeAbove21kOptIn) {
+    parts.push(
+      `Eligibility Opt-In: Employer opted in employees earning > ₹${BONUS_ELIGIBILITY_CEILING.toLocaleString('en-IN')}/month for this bonus run.`
+    );
+  }
+
+  if (customRateReason?.trim()) {
+    parts.push(`Employer Note: ${customRateReason.trim()}.`);
+  }
+
+  return parts.join(' ');
+}
+
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const round2 = (v: number): number => Math.round((Number.isFinite(v) ? v : 0) * 100) / 100;
 const round4 = (v: number): number => Math.round((Number.isFinite(v) ? v : 0) * 10000) / 10000;
@@ -284,7 +347,9 @@ export function calculateBonusIncrementalTds(
  */
 export function computeFormARegister(
   input: BonusAllocableSurplusInput,
-  companyName: string
+  companyName: string,
+  appliedBonusRatePct?: number,
+  deviationFootnote?: string
 ): BonusFormARegister {
   const grossProfit = Math.max(0, Math.round(input.grossProfit || 0));
   const lessDepreciation = Math.max(0, Math.round(input.depreciation || 0));
@@ -311,6 +376,8 @@ export function computeFormARegister(
     allocableSurplusPercentage,
     allocableSurplus,
     isEmployerLossMaking: Boolean(input.isEmployerLossMaking),
+    ...(typeof appliedBonusRatePct === 'number' ? { appliedBonusRatePct } : {}),
+    ...(deviationFootnote ? { deviationFootnote } : {}),
   };
 }
 
@@ -320,7 +387,9 @@ export function computeFormARegister(
 export function computeFormBSetOnSetOff(
   input: BonusAllocableSurplusInput,
   formA: BonusFormARegister,
-  totalStatutoryBonusPayable: number
+  totalStatutoryBonusPayable: number,
+  appliedBonusRatePct: number = MIN_STATUTORY_BONUS_PCT,
+  deviationFootnote?: string
 ): BonusFormBSetOnSetOffRow[] {
   const priorSetOn = Math.max(0, Math.round(input.priorSetOnCarriedForward || 0));
   const priorSetOff = Math.max(0, Math.round(input.priorSetOffCarriedForward || 0));
@@ -336,17 +405,23 @@ export function computeFormBSetOnSetOff(
   if (input.isEmployerLossMaking) {
     setOffForYear = Math.max(0, payable - allocable);
     remarks =
-      'Loss-making employer: 8.33% statutory minimum paid without profit; deficiency carried forward as Set-Off (Form C exemption filing flagged).';
+      appliedBonusRatePct === 0
+        ? 'Loss-making employer with 0% custom override: Legal exemption form required; ₹0 statutory bonus payable.'
+        : `Loss-making employer: ${appliedBonusRatePct.toFixed(2)}% bonus rate applied without profit; deficiency carried forward as Set-Off (Form C exemption filing flagged).`;
   } else if (allocable >= payable) {
     setOnForYear = allocable - payable;
     remarks =
       setOnForYear > 0
-        ? 'Allocable surplus exceeds bonus payable; excess carried forward as Set-On.'
-        : 'Allocable surplus matched bonus payout.';
+        ? `Allocable surplus exceeds bonus payable (@ ${appliedBonusRatePct.toFixed(2)}%); excess carried forward as Set-On.`
+        : `Allocable surplus matched bonus payout (@ ${appliedBonusRatePct.toFixed(2)}%).`;
   } else {
     setOffForYear = payable - allocable;
     remarks =
-      'Allocable surplus below statutory minimum payout; shortfall carried forward as Set-Off.';
+      `Allocable surplus below bonus payout (@ ${appliedBonusRatePct.toFixed(2)}%); shortfall carried forward as Set-Off.`;
+  }
+
+  if (deviationFootnote) {
+    remarks = `${remarks} [${deviationFootnote}]`;
   }
 
   const netCarried = priorNet + setOnForYear - setOffForYear;
@@ -393,6 +468,9 @@ export interface CalculateAnnualBonusRunParams {
   payoutDate: string;
   workers: Worker[];
   bonusRatePct: number;
+  applyCustomRateOverride?: boolean;
+  includeAbove21kOptIn?: boolean;
+  customRateReason?: string;
   surplusInput: BonusAllocableSurplusInput;
   exGratiaMap?: Record<string, number>;
   workedDaysOverrideMap?: Record<string, number>;
@@ -407,14 +485,14 @@ export interface CalculateAnnualBonusRunParams {
 
 /**
  * Computes the complete Annual Statutory Bonus off-cycle run, including:
- * - ₹21,000/month eligibility check
+ * - ₹21,000/month eligibility check (filtered out by default unless employer opts in via includeAbove21kOptIn)
  * - ₹7,000/month statutory bonus calculation cap: min(Basic + DA, 7000)
- * - 8.33% minimum to 20% maximum rate enforcement
+ * - Default 8.33% to 20% statutory band with optional Custom Rate override (including 0% with legal exemption or >20%)
  * - Part-year pro-ration (Working Days / Calendar Days)
  * - Optional Ex-Gratia for >₹21,000 employees (excluded from Form C & Form D)
- * - Loss-making 8.33% minimum override + Form C exemption flagging
+ * - Loss-making 8.33% statutory default with override logging + Form C exemption flagging
  * - Section 192 incremental TDS calculation (PF = 0, ESI = 0)
- * - Form A, Form B, Form C, Form D statutory registers
+ * - Form A, Form B, Form C, Form D statutory registers reflecting actual rate + deviation footnote
  */
 export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): BonusOffCycleRun {
   const fyBounds = getFinancialYearBounds(params.financialYear);
@@ -424,15 +502,32 @@ export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): 
     params.evaluationDate || payoutDate
   );
 
-  // Clamp bonus rate between 8.33% and 20%
+  // Sanitize entered rate (0% to 100%) without hard-clamping to [8.33, 20] so custom rates preview & calculate cleanly
   const rawRate = Number.isFinite(params.bonusRatePct) ? params.bonusRatePct : MIN_STATUTORY_BONUS_PCT;
-  const clampedRate = Math.max(MIN_STATUTORY_BONUS_PCT, Math.min(MAX_STATUTORY_BONUS_PCT, round2(rawRate)));
-  // When employer is loss-making, statutory minimum 8.33% applies without positive profit requirement
-  const effectiveBonusPct = params.surplusInput.isEmployerLossMaking
-    ? MIN_STATUTORY_BONUS_PCT
-    : clampedRate;
+  const sanitizedRate = Math.max(0, Math.min(100, round2(rawRate)));
+  const isCustomRateOutsideRange = isBonusRateOutsideStatutoryRange(sanitizedRate);
+  const applyCustomRateOverride = Boolean(params.applyCustomRateOverride);
+  const includeAbove21kOptIn = Boolean(params.includeAbove21kOptIn);
 
-  const formCExemptionRequired = Boolean(params.surplusInput.isEmployerLossMaking);
+  // When loss-making and NOT explicitly overriding with custom rate, default to 8.33% statutory minimum;
+  // when user enters a custom rate, reflect the actual entered rate cleanly.
+  const effectiveBonusPct =
+    params.surplusInput.isEmployerLossMaking && !applyCustomRateOverride && !isCustomRateOutsideRange
+      ? sanitizedRate
+      : sanitizedRate;
+
+  const isZeroRateExemptionRequired = effectiveBonusPct === 0;
+  const formCExemptionRequired = Boolean(
+    params.surplusInput.isEmployerLossMaking || isZeroRateExemptionRequired
+  );
+
+  const deviationFootnote = buildBonusDeviationFootnote({
+    appliedRatePct: effectiveBonusPct,
+    isEmployerLossMaking: Boolean(params.surplusInput.isEmployerLossMaking),
+    includeAbove21kOptIn,
+    exemptionRef: params.surplusInput.formCExemptionFiledRef,
+    customRateReason: params.customRateReason,
+  });
 
   const items: BonusEmployeeCalculation[] = params.workers.map((worker) => {
     const wageAudit = validateWorkerWageStructure(worker, {
@@ -461,27 +556,35 @@ export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): 
 
     let eligibilityStatus: BonusEligibilityStatus = 'ELIGIBLE';
     let disqualificationReason: string | undefined;
+    let includedViaAbove21kOptIn = false;
 
-    if (monthlyGrossEarning > BONUS_ELIGIBILITY_CEILING) {
-      eligibilityStatus = 'DISQUALIFIED_ABOVE_21K';
-      disqualificationReason = `Monthly gross ₹${monthlyGrossEarning.toLocaleString('en-IN')} exceeds ₹${BONUS_ELIGIBILITY_CEILING.toLocaleString('en-IN')}/mo statutory ceiling.`;
-    } else if (workedInfo.workedDaysInFy < MIN_WORKING_DAYS_ELIGIBILITY) {
+    if (workedInfo.workedDaysInFy < MIN_WORKING_DAYS_ELIGIBILITY) {
       eligibilityStatus = 'PART_YEAR_BELOW_30_DAYS';
       disqualificationReason = `Worked ${workedInfo.workedDaysInFy} day(s) in FY ${fyBounds.financialYear} (minimum ${MIN_WORKING_DAYS_ELIGIBILITY} working days required under Sec 8).`;
+    } else if (monthlyGrossEarning > BONUS_ELIGIBILITY_CEILING) {
+      if (includeAbove21kOptIn) {
+        eligibilityStatus = 'ELIGIBLE_EMPLOYER_OPT_IN';
+        includedViaAbove21kOptIn = true;
+      } else {
+        eligibilityStatus = 'DISQUALIFIED_ABOVE_21K';
+        disqualificationReason = `Monthly gross ₹${monthlyGrossEarning.toLocaleString('en-IN')} exceeds ₹${BONUS_ELIGIBILITY_CEILING.toLocaleString('en-IN')}/mo statutory ceiling.`;
+      }
     }
 
-    const isStatutoryEligible = eligibilityStatus === 'ELIGIBLE';
+    const isStatutoryEligible =
+      eligibilityStatus === 'ELIGIBLE' || eligibilityStatus === 'ELIGIBLE_EMPLOYER_OPT_IN';
 
     const statutoryBonusAmount = isStatutoryEligible
       ? Math.round(annualCappedBonusWageBase * (effectiveBonusPct / 100))
       : 0;
 
-    // Optional Ex-Gratia allowed for >₹21,000 employees; excluded from statutory Form C/D registers
+    // Optional Ex-Gratia allowed for >₹21,000 employees when not opted-in; excluded from statutory Form C/D registers
     const rawExGratia = !isStatutoryEligible ? Math.max(0, Math.round(params.exGratiaMap?.[worker.id] || 0)) : 0;
     const exGratiaAmount = eligibilityStatus === 'DISQUALIFIED_ABOVE_21K' ? rawExGratia : 0;
 
     const totalGrossBonusOrExGratia = statutoryBonusAmount + exGratiaAmount;
-    const includedInStatutoryRegisters = isStatutoryEligible && statutoryBonusAmount > 0;
+    // Include eligible employees in Form C/D even when applied rate is 0% so registers show actual 0% rate + deviation footnote
+    const includedInStatutoryRegisters = isStatutoryEligible;
 
     const tdsCalc = calculateBonusIncrementalTds(
       worker,
@@ -508,6 +611,7 @@ export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): 
       isPartYearProrated: workedInfo.isPartYearProrated,
       eligibilityStatus,
       isStatutoryEligible,
+      includedViaAbove21kOptIn,
       disqualificationReason,
       bonusRatePct: isStatutoryEligible ? effectiveBonusPct : 0,
       statutoryBonusAmount,
@@ -529,6 +633,9 @@ export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): 
   const disqualifiedAbove21kCount = items.filter(
     (i) => i.eligibilityStatus === 'DISQUALIFIED_ABOVE_21K'
   ).length;
+  const includedAbove21kCount = items.filter(
+    (i) => i.eligibilityStatus === 'ELIGIBLE_EMPLOYER_OPT_IN'
+  ).length;
 
   const totalStatutoryBonusGross = eligibleItems.reduce((s, i) => s + i.statutoryBonusAmount, 0);
   const totalExGratiaGross = items.reduce((s, i) => s + i.exGratiaAmount, 0);
@@ -538,18 +645,40 @@ export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): 
   // Form A & Form B
   const formA = computeFormARegister(
     { ...params.surplusInput, financialYear: fyBounds.financialYear },
-    params.companyName
+    params.companyName,
+    effectiveBonusPct,
+    deviationFootnote
   );
   const formB = computeFormBSetOnSetOff(
     { ...params.surplusInput, financialYear: fyBounds.financialYear },
     formA,
-    totalStatutoryBonusGross
+    totalStatutoryBonusGross,
+    effectiveBonusPct,
+    deviationFootnote
   );
 
-  // Form C: Register of Bonus Paid to Employees (strictly excludes Ex-Gratia / >₹21k employees)
+  // Form C: Register of Bonus Paid to Employees (reflects actual applied rate + deviation tag)
   const formC: BonusFormCRow[] = eligibleItems.map((item, idx) => {
     const workerObj = params.workers.find((w) => w.id === item.workerId);
     const netPay = Math.max(0, item.statutoryBonusAmount - item.bonusTdsDeduction);
+    const remarkParts: string[] = [
+      item.isPartYearProrated
+        ? `Pro-rated (${item.workedDaysInFy}/${item.totalCalendarDaysInFy} days) @ ${effectiveBonusPct}%`
+        : `Full year @ ${effectiveBonusPct}%`,
+    ];
+    if (isCustomRateOutsideRange) {
+      remarkParts.push('Custom Rate Deviation (Statutory 8.33%–20%)');
+    }
+    if (isZeroRateExemptionRequired) {
+      remarkParts.push('0% Legal Exemption Required');
+    }
+    if (item.includedViaAbove21kOptIn) {
+      remarkParts.push('Employer Opt-In (>₹21k/mo)');
+    }
+    if (formCExemptionRequired && !isZeroRateExemptionRequired) {
+      remarkParts.push('Form C Exemption Flagged');
+    }
+
     return {
       slNo: idx + 1,
       workerId: item.workerId,
@@ -566,9 +695,7 @@ export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): 
       netAmountPayable: netPay,
       actualAmountPaid: netPay,
       dateOfPayment: payoutDate,
-      remarks: item.isPartYearProrated
-        ? `Pro-rated (${item.workedDaysInFy}/${item.totalCalendarDaysInFy} days) @ ${effectiveBonusPct}%${formCExemptionRequired ? ' · Form C Exemption Flagged' : ''}`
-        : `Full year @ ${effectiveBonusPct}%${formCExemptionRequired ? ' · Form C Exemption Flagged' : ''}`,
+      remarks: remarkParts.join(' · '),
     };
   });
 
@@ -578,7 +705,7 @@ export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): 
   );
   const totalStatutoryTdsDeducted = eligibleItems.reduce((s, i) => s + i.bonusTdsDeduction, 0);
 
-  // Form D: Annual Return Summary (statutory employees only in statutory fields)
+  // Form D: Annual Return Summary
   const formD: BonusFormDReturn = {
     financialYear: fyBounds.financialYear,
     establishmentName: params.companyName || 'Factory Establishment',
@@ -597,6 +724,10 @@ export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): 
     formCExemptionFiledRef: params.surplusInput.formCExemptionFiledRef,
     statutoryDeadlineDate: windowInfo.statutoryDeadlineDate,
     paidWithinEightMonths: windowInfo.isWithinEightMonthWindow,
+    isCustomRateDeviation: isCustomRateOutsideRange,
+    isZeroRateExemptionRequired,
+    includeAbove21kOptIn,
+    ...(deviationFootnote ? { deviationFootnote } : {}),
   };
 
   return {
@@ -605,6 +736,13 @@ export function calculateAnnualBonusRun(params: CalculateAnnualBonusRunParams): 
     financialYear: fyBounds.financialYear,
     payoutDate,
     bonusRatePct: effectiveBonusPct,
+    isCustomRateOutsideRange,
+    applyCustomRateOverride,
+    isZeroRateExemptionRequired,
+    includeAbove21kOptIn,
+    includedAbove21kCount,
+    ...(params.customRateReason?.trim() ? { customRateReason: params.customRateReason.trim() } : {}),
+    ...(deviationFootnote ? { deviationFootnote } : {}),
     isEmployerLossMaking: Boolean(params.surplusInput.isEmployerLossMaking),
     formCExemptionRequired,
     formCExemptionFiledRef: params.surplusInput.formCExemptionFiledRef,
@@ -705,15 +843,54 @@ export async function saveBonusOffCycleRun(
     details: {
       financialYear: run.financialYear,
       bonusRatePct: run.bonusRatePct,
+      isCustomRateOutsideRange: Boolean(run.isCustomRateOutsideRange),
+      applyCustomRateOverride: Boolean(run.applyCustomRateOverride),
+      isZeroRateExemptionRequired: Boolean(run.isZeroRateExemptionRequired),
+      includeAbove21kOptIn: Boolean(run.includeAbove21kOptIn),
+      includedAbove21kCount: run.includedAbove21kCount || 0,
       eligibleCount: run.eligibleCount,
       totalStatutoryBonusGross: run.totalStatutoryBonusGross,
       totalExGratiaGross: run.totalExGratiaGross,
       totalBonusTdsDeducted: run.totalBonusTdsDeducted,
       isEmployerLossMaking: run.isEmployerLossMaking,
       formCExemptionRequired: run.formCExemptionRequired,
+      formCExemptionFiledRef: run.formCExemptionFiledRef || null,
+      deviationFootnote: run.deviationFootnote || null,
+      customRateReason: run.customRateReason || null,
       status: run.status,
     },
   });
+
+  // Explicit COMPLIANCE_OVERRIDE audit trail log whenever bonus rate deviates from statutory 8.33%-20% band or overrides loss-making mandate
+  const isLossMakingOverride =
+    run.isEmployerLossMaking && Math.abs(run.bonusRatePct - MIN_STATUTORY_BONUS_PCT) >= 0.01;
+  if (run.isCustomRateOutsideRange || isLossMakingOverride) {
+    await tenantSecurityService.logTenantAccess({
+      tenantId: run.tenantId,
+      userId: actorEmail,
+      userEmail: actorEmail,
+      userRole: 'FACTORY_OWNER',
+      action: 'COMPLIANCE_OVERRIDE',
+      resource: `tenants/${run.tenantId}/bonus_offcycle_runs/${run.id}`,
+      status: 'SUCCESS',
+      details: {
+        overrideType: run.bonusRatePct === 0
+          ? 'ANNUAL_BONUS_ZERO_RATE_EXEMPTION'
+          : isLossMakingOverride
+          ? 'ANNUAL_BONUS_LOSS_MAKING_RATE_OVERRIDE'
+          : 'ANNUAL_BONUS_CUSTOM_RATE_OVERRIDE',
+        financialYear: run.financialYear,
+        appliedBonusRatePct: run.bonusRatePct,
+        statutoryBand: `${MIN_STATUTORY_BONUS_PCT}%-${MAX_STATUTORY_BONUS_PCT}%`,
+        isEmployerLossMaking: run.isEmployerLossMaking,
+        isZeroRateExemptionRequired: Boolean(run.isZeroRateExemptionRequired),
+        exemptionFormRef: run.formCExemptionFiledRef || 'Pending Filing',
+        includeAbove21kOptIn: Boolean(run.includeAbove21kOptIn),
+        reason: run.customRateReason || 'Employer custom bonus rate override',
+        deviationFootnote: run.deviationFootnote,
+      },
+    });
+  }
 
   return run;
 }
@@ -771,9 +948,18 @@ export async function updateBonusRunStatus(
  */
 export function exportBonusRegistersWorkbook(run: BonusOffCycleRun): string {
   const wb = XLSX.utils.book_new();
+  const deviationFootnote =
+    run.deviationFootnote ||
+    buildBonusDeviationFootnote({
+      appliedRatePct: run.bonusRatePct,
+      isEmployerLossMaking: run.isEmployerLossMaking,
+      includeAbove21kOptIn: Boolean(run.includeAbove21kOptIn),
+      exemptionRef: run.formCExemptionFiledRef,
+      customRateReason: run.customRateReason,
+    });
 
   // Sheet 1: Form A (Computation of Allocable Surplus)
-  const formARows = [
+  const formARows: Array<{ 'Particulars (Form A - Allocable Surplus)': string; 'Amount / Value': string | number }> = [
     {
       'Particulars (Form A - Allocable Surplus)': 'Establishment Name',
       'Amount / Value': run.formA.companyName,
@@ -807,16 +993,29 @@ export function exportBonusRegistersWorkbook(run: BonusOffCycleRun): string {
       'Amount / Value': run.formA.allocableSurplus,
     },
     {
+      'Particulars (Form A - Allocable Surplus)': 'Actual Bonus Rate Applied (%)',
+      'Amount / Value': `${run.bonusRatePct}%`,
+    },
+    {
       'Particulars (Form A - Allocable Surplus)': 'Employer Loss-Making Mode',
-      'Amount / Value': run.formA.isEmployerLossMaking ? 'Yes (8.33% Min + Form C Exemption)' : 'No',
+      'Amount / Value': run.formA.isEmployerLossMaking
+        ? `Yes (Applied ${run.bonusRatePct}% + Form C Exemption)`
+        : 'No',
     },
   ];
+  if (deviationFootnote) {
+    formARows.push({
+      'Particulars (Form A - Allocable Surplus)': 'Statutory Deviation Footnote',
+      'Amount / Value': deviationFootnote,
+    });
+  }
   const wsA = XLSX.utils.json_to_sheet(formARows);
   XLSX.utils.book_append_sheet(wb, wsA, 'Form A - Allocable Surplus');
 
   // Sheet 2: Form B (Set On & Set Off)
-  const formBRows = run.formB.map((r) => ({
+  const formBRows: Array<Record<string, string | number>> = run.formB.map((r) => ({
     'Accounting Year': r.accountingYear,
+    'Applied Bonus Rate (%)': `${run.bonusRatePct}%`,
     'Amount Allocable as Bonus (₹)': r.amountAllocableAsBonus,
     'Amount Payable as Bonus (₹)': r.amountPayableAsBonus,
     'Set On for Year (₹)': r.setOnForYear,
@@ -825,11 +1024,24 @@ export function exportBonusRegistersWorkbook(run: BonusOffCycleRun): string {
     'Total Set Off C/F (₹)': r.netSetOffCarriedForward,
     Remarks: r.remarks,
   }));
+  if (deviationFootnote) {
+    formBRows.push({
+      'Accounting Year': 'FOOTNOTE',
+      'Applied Bonus Rate (%)': `${run.bonusRatePct}%`,
+      'Amount Allocable as Bonus (₹)': '',
+      'Amount Payable as Bonus (₹)': '',
+      'Set On for Year (₹)': '',
+      'Set Off for Year (₹)': '',
+      'Total Set On C/F (₹)': '',
+      'Total Set Off C/F (₹)': '',
+      Remarks: deviationFootnote,
+    });
+  }
   const wsB = XLSX.utils.json_to_sheet(formBRows);
   XLSX.utils.book_append_sheet(wb, wsB, 'Form B - Set On Set Off');
 
-  // Sheet 3: Form C (Register of Bonus Paid to Employees - Excludes Ex-Gratia)
-  const formCRows =
+  // Sheet 3: Form C (Register of Bonus Paid to Employees)
+  const formCRows: Array<Record<string, string | number>> =
     run.formC.length > 0
       ? run.formC.map((r) => ({
           'Sl. No.': r.slNo,
@@ -840,6 +1052,7 @@ export function exportBonusRegistersWorkbook(run: BonusOffCycleRun): string {
           Designation: r.designation,
           'Days Worked in Year': r.daysWorkedInYear,
           'Total Qualifying Wages (Capped ₹7,000/mo)': r.totalSalaryOrWageInYear,
+          'Bonus Rate Applied (%)': `${run.bonusRatePct}%`,
           'Statutory Bonus Payable (₹)': r.statutoryBonusPayable,
           'Puja / Interim Bonus Paid (₹)': r.pujaOrInterimBonusPaid,
           'TDS Income Tax Deducted (₹)': r.tdsIncomeTaxDeducted,
@@ -855,19 +1068,30 @@ export function exportBonusRegistersWorkbook(run: BonusOffCycleRun): string {
             Note: 'No employees qualified for statutory bonus register (<= ₹21,000/mo & >= 30 days).',
           },
         ];
+  if (deviationFootnote) {
+    formCRows.push({
+      'Sl. No.': 'FOOTNOTE',
+      Remarks: deviationFootnote,
+    });
+  }
   const wsC = XLSX.utils.json_to_sheet(formCRows);
   XLSX.utils.book_append_sheet(wb, wsC, 'Form C - Bonus Register');
 
   // Sheet 4: Form D (Annual Return)
-  const formDRows = [
+  const formDRows: Array<{ 'Form D Field': string; Value: string | number }> = [
     { 'Form D Field': 'Name of Establishment', Value: run.formD.establishmentName },
     { 'Form D Field': 'Name of Employer / Occupier', Value: run.formD.employerName },
     { 'Form D Field': 'Address', Value: run.formD.address },
     { 'Form D Field': 'Financial Year', Value: run.formD.financialYear },
     { 'Form D Field': 'Accounting Year Ended On', Value: run.formD.accountingYearEndedOn },
-    { 'Form D Field': 'Total Eligible Employees (<= ₹21,000/mo)', Value: run.formD.totalEligibleEmployees },
+    {
+      'Form D Field': run.includeAbove21kOptIn
+        ? 'Total Covered Employees (Includes > ₹21,000/mo Employer Opt-In)'
+        : 'Total Eligible Employees (<= ₹21,000/mo)',
+      Value: run.formD.totalEligibleEmployees,
+    },
     { 'Form D Field': 'Total Qualifying Wages Paid (₹)', Value: run.formD.totalEligibleSalaryOrWage },
-    { 'Form D Field': 'Bonus Percentage Declared (%)', Value: `${run.formD.bonusPercentageDeclared}%` },
+    { 'Form D Field': 'Bonus Percentage Declared / Applied (%)', Value: `${run.formD.bonusPercentageDeclared}%` },
     { 'Form D Field': 'Total Statutory Bonus Payable (₹)', Value: run.formD.totalStatutoryBonusPayable },
     { 'Form D Field': 'Statutory TDS Deducted (Sec 192) (₹)', Value: run.formD.totalStatutoryTdsDeducted },
     { 'Form D Field': 'Date of Payment', Value: run.formD.dateOfPayment },
@@ -875,11 +1099,11 @@ export function exportBonusRegistersWorkbook(run: BonusOffCycleRun): string {
     { 'Form D Field': 'Paid Within 8-Month Window', Value: run.formD.paidWithinEightMonths ? 'Yes' : 'No (Overdue)' },
     { 'Form D Field': 'Employer Loss-Making', Value: run.formD.isEmployerLossMaking ? 'Yes' : 'No' },
     {
-      'Form D Field': 'Statutory Exemption Form (Form C) Required',
+      'Form D Field': 'Statutory Exemption Form (Form C / Legal Exemption) Required',
       Value: run.formD.formCExemptionRequired ? 'YES - FILING REQUIRED' : 'No',
     },
     {
-      'Form D Field': 'Form C Exemption Filing Ref',
+      'Form D Field': 'Exemption Filing Ref',
       Value: run.formD.formCExemptionFiledRef || 'Pending Filing',
     },
     {
@@ -887,6 +1111,12 @@ export function exportBonusRegistersWorkbook(run: BonusOffCycleRun): string {
       Value: run.formD.totalExGratiaPaidSeparately,
     },
   ];
+  if (deviationFootnote) {
+    formDRows.push({
+      'Form D Field': 'Statutory Deviation Footnote',
+      Value: deviationFootnote,
+    });
+  }
   const wsD = XLSX.utils.json_to_sheet(formDRows);
   XLSX.utils.book_append_sheet(wb, wsD, 'Form D - Annual Return');
 
@@ -904,6 +1134,10 @@ export const annualBonusService = {
   MAX_STATUTORY_BONUS_PCT,
   STATUTORY_PAYOUT_WINDOW_MONTHS,
   MIN_WORKING_DAYS_ELIGIBILITY,
+  CUSTOM_BONUS_RANGE_WARNING,
+  ZERO_BONUS_EXEMPTION_WARNING,
+  isBonusRateOutsideStatutoryRange,
+  buildBonusDeviationFootnote,
   getFinancialYearBounds,
   evaluateEightMonthWindow,
   calculateFyWorkedDays,

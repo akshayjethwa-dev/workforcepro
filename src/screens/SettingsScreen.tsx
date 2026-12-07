@@ -42,6 +42,7 @@ import {
   SCHEDULED_EMPLOYMENT_CATEGORIES,
 } from '../services/minimumWageDatabase';
 import { SUPPORTED_CURRENCIES, resolvePayslipCurrency } from '../utils/payslipFormatting';
+import { broadcastOrgSettingsUpdated } from '../utils/featureAccess';
 
 import { doc, updateDoc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '../lib/firebase';
@@ -533,7 +534,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ mode = 'PRIMARY'
     try {
       if (profile.tenantId && settings) {
         await dbService.saveOrgSettings(profile.tenantId, settings);
-        setInitialSettings(settings); 
+        setInitialSettings(settings);
+        broadcastOrgSettingsUpdated(profile.tenantId, settings);
       }
       if (profile.tenantId && waConfig) {
         await whatsappService.saveWhatsAppConfig(profile.tenantId, waConfig);
@@ -753,6 +755,44 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ mode = 'PRIMARY'
                           </span>
                           <span className="text-[11px] text-slate-500 block mt-0.5 leading-relaxed">
                             Workers can inspect their full payslip read-only via Magic Link, but Download PDF, Share, and Print actions are hidden.
+                          </span>
+                        </label>
+                      </div>
+
+                      {/* Field Operations Feature Flag (Story E402-S2) */}
+                      <div className="flex items-start gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200/80">
+                        <input
+                          id="enable-field-operations-toggle"
+                          type="checkbox"
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          checked={
+                            tenantPlan === 'PRO' ||
+                            tenantPlan === 'ENTERPRISE' ||
+                            Boolean(settings.enableFieldOperations)
+                          }
+                          disabled={tenantPlan === 'PRO' || tenantPlan === 'ENTERPRISE'}
+                          onChange={(e) =>
+                            setSettings((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    enableFieldOperations: e.target.checked,
+                                  }
+                                : null
+                            )
+                          }
+                        />
+                        <label htmlFor="enable-field-operations-toggle" className="cursor-pointer">
+                          <span className="text-xs font-semibold text-slate-900 flex items-center gap-2 flex-wrap">
+                            <span>Enable Field Operations Tab</span>
+                            {(tenantPlan === 'PRO' || tenantPlan === 'ENTERPRISE') && (
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                Included in {tenantPlan}
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-[11px] text-slate-500 block mt-0.5 leading-relaxed">
+                            Shows the dedicated Field Operations tab for Live Location Map, shift breadcrumb routes, and Lone Worker SOS monitoring without cluttering Daily Attendance.
                           </span>
                         </label>
                       </div>
@@ -2547,52 +2587,31 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ mode = 'PRIMARY'
                   </div>
                 </div>
 
-                {/* Service Outage Fail-Closed / Fail-Open Policies */}
+                {/* Service Outage Silent Fail-Open Policy (Story E402-S3) */}
                 <div className="p-4 bg-indigo-50/70 border border-indigo-200 rounded-2xl space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-xs text-indigo-950 flex items-center gap-1.5">
                       <Shield size={16} className="text-indigo-600" />
-                      Attestation Service Outage Fail-Safe Rules (Key AC 4)
+                      Attestation Service Outage Fail-Safe (Silent Fallback)
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const current = deviceAttestationService.isOutageSimulated();
-                        deviceAttestationService.setOutageSimulated(!current);
-                        setSettings(prev => {
-                          if (!prev) return prev;
-                          return {
-                            ...prev,
-                            deviceIntegrityConfig: {
-                              ...(prev.deviceIntegrityConfig || DEFAULT_DEVICE_INTEGRITY_CONFIG),
-                              simulateOutage: !current
-                            }
-                          };
-                        });
-                        toast.info(!current ? 'Simulating Play Integrity 503 outage' : 'Restored normal attestation connectivity');
-                      }}
-                      className="px-2.5 py-1 text-[10px] font-bold rounded-lg border border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-100 transition"
-                    >
-                      {deviceAttestationService.isOutageSimulated() ? '⚡ Stop Outage Simulation' : '⚡ Test Outage (HTTP 503)'}
-                    </button>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                     <div className="p-2.5 bg-white rounded-xl border border-indigo-100 flex items-start gap-2">
-                      <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0 mt-1.5"></span>
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0 mt-1.5"></span>
                       <div>
-                        <strong className="text-slate-800 block text-[11px]">High-Risk: Attendance Punches</strong>
+                        <strong className="text-slate-800 block text-[11px]">Attendance Punches</strong>
                         <p className="text-[10px] text-slate-500">
-                          <strong>Fail Closed:</strong> Punches are rejected or queued in local E2 buffer with <code className="text-slate-700">UNVERIFIED_DEVICE</code> flag until Play Integrity recovers.
+                          <strong>Silent Fail-Open:</strong> During Google/Apple attestation timeouts or outages, punches succeed normally with flag <code className="text-slate-700">ATTESTATION_OUTAGE</code> and route a review card to the Manager Action Inbox.
                         </p>
                       </div>
                     </div>
                     <div className="p-2.5 bg-white rounded-xl border border-indigo-100 flex items-start gap-2">
                       <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0 mt-1.5"></span>
                       <div>
-                        <strong className="text-slate-800 block text-[11px]">Low-Risk: Viewing Payslips &amp; Profiles</strong>
+                        <strong className="text-slate-800 block text-[11px]">Viewing Payslips &amp; Profiles</strong>
                         <p className="text-[10px] text-slate-500">
-                          <strong>Fail Open:</strong> Allowed with audit flag <code className="text-slate-700">ATTESTATION_OUTAGE_BYPASS</code> so workers can access pay information uninterrupted.
+                          <strong>Fail-Open:</strong> Allowed uninterrupted with audit flag <code className="text-slate-700">ATTESTATION_OUTAGE</code> so workers always have access to pay records.
                         </p>
                       </div>
                     </div>

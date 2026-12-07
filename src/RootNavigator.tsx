@@ -12,10 +12,19 @@ import { WorkersScreen } from './screens/WorkersScreen';
 import { AddWorkerScreen } from './screens/AddWorkerScreen';
 import { AttendanceKioskScreen } from './screens/AttendanceKioskScreen';
 import { AttendanceScreen } from './screens/AttendanceScreen';
+import { FieldOperationsScreen } from './screens/FieldOperationsScreen';
+import { DevToolsScreen } from './screens/DevToolsScreen';
 import { PayrollScreen } from './screens/PayrollScreen';
 import { DailyWageScreen } from './screens/DailyWageScreen';
 import { TeamScreen } from './screens/TeamScreen';
-import { ScreenName, Worker, KioskTerminal } from './types/index';
+import { ScreenName, Worker, KioskTerminal, OrgSettings } from './types/index';
+import { dbService } from './services/db';
+import {
+  isFieldOperationsEnabled,
+  isDevToolsAccessible,
+  DEV_TOOLS_VISIBILITY_EVENT,
+  ORG_SETTINGS_UPDATED_EVENT,
+} from './utils/featureAccess';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { WorkerHistoryScreen } from './screens/WorkerHistoryScreen';
 import { WorkerSelfServiceScreen } from './screens/WorkerSelfServiceScreen';
@@ -141,7 +150,7 @@ function extractMagicLinkRoute(
 }
 
 const RootNavigatorInner: React.FC = () => {
-  const { user, activeRole, loading, logout, roleChangeEvent, clearRoleChangeEvent, profile } = useAuth();
+  const { user, activeRole, tenantPlan, loading, logout, roleChangeEvent, clearRoleChangeEvent, profile } = useAuth();
   const { isEntitled } = useEntitlements();
   const { toast } = useToast();
   const location = useLocation();
@@ -150,6 +159,49 @@ const RootNavigatorInner: React.FC = () => {
   const [isRegistering, setIsRegistering] = useState(false);
   const [workerToEdit, setWorkerToEdit] = useState<Worker | undefined>(undefined);
   const [kioskBranchId, setKioskBranchId] = useState<string>('default');
+  const [orgSettings, setOrgSettings] = useState<OrgSettings | null>(null);
+  const [devToolsTick, setDevToolsTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const loadSettings = () => {
+      if (!profile?.tenantId) {
+        if (active) setOrgSettings(null);
+        return;
+      }
+      dbService
+        .getOrgSettings(profile.tenantId)
+        .then((s) => {
+          if (active && s) setOrgSettings(s);
+        })
+        .catch(() => {});
+    };
+    loadSettings();
+
+    const onSettingsUpdated = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (detail?.settings) {
+        setOrgSettings(detail.settings);
+      } else {
+        loadSettings();
+      }
+    };
+    const onDevToolsChanged = () => setDevToolsTick((t) => t + 1);
+
+    window.addEventListener(ORG_SETTINGS_UPDATED_EVENT, onSettingsUpdated);
+    window.addEventListener(DEV_TOOLS_VISIBILITY_EVENT, onDevToolsChanged);
+    return () => {
+      active = false;
+      window.removeEventListener(ORG_SETTINGS_UPDATED_EVENT, onSettingsUpdated);
+      window.removeEventListener(DEV_TOOLS_VISIBILITY_EVENT, onDevToolsChanged);
+    };
+  }, [profile?.tenantId]);
+
+  const fieldOpsAllowed = isFieldOperationsEnabled({ tenantPlan, orgSettings });
+  const devToolsAllowed = React.useMemo(
+    () => isDevToolsAccessible(activeRole),
+    [activeRole, devToolsTick]
+  );
 
   // Track which tenant we have already evaluated for migration-redirect,
   // so we only force the wizard on the first visit per tenant.
@@ -500,8 +552,30 @@ const RootNavigatorInner: React.FC = () => {
         path="/attendance"
         element={
           <RoleProtectedRoute allowedRoles={['TENANT_ADMIN', 'MANAGER']}>
-            {withShell(<AttendanceScreen />)}
+            {withShell(<AttendanceScreen onNavigate={handleNavigate} />)}
           </RoleProtectedRoute>
+        }
+      />
+      <Route
+        path="/field-ops"
+        element={
+          <RoleProtectedRoute allowedRoles={['TENANT_ADMIN', 'MANAGER']}>
+            {fieldOpsAllowed ? (
+              withShell(<FieldOperationsScreen onNavigate={handleNavigate} />)
+            ) : (
+              <Navigate to="/attendance" replace />
+            )}
+          </RoleProtectedRoute>
+        }
+      />
+      <Route
+        path="/dev-tools"
+        element={
+          devToolsAllowed ? (
+            withShell(<DevToolsScreen />)
+          ) : (
+            <Navigate to={defaultHomePath} replace />
+          )
         }
       />
       <Route
@@ -531,7 +605,7 @@ const RootNavigatorInner: React.FC = () => {
       <Route
         path="/inbox"
         element={
-          <RoleProtectedRoute allowedRoles={['TENANT_ADMIN']}>
+          <RoleProtectedRoute allowedRoles={['TENANT_ADMIN', 'MANAGER']}>
             {withShell(<InboxScreen onNavigate={handleNavigate} />)}
           </RoleProtectedRoute>
         }
@@ -726,7 +800,7 @@ const RootNavigatorInner: React.FC = () => {
       <Route
         path="/worker-history"
         element={
-          <RoleProtectedRoute allowedRoles={['TENANT_ADMIN', 'WORKER']}>
+          <RoleProtectedRoute allowedRoles={['TENANT_ADMIN', 'MANAGER', 'WORKER']}>
             {withShell(<WorkerHistoryScreen />)}
           </RoleProtectedRoute>
         }

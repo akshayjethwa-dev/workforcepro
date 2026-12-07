@@ -60,6 +60,7 @@ export const SYNC_BANNER_ALLOWED_ROLES: ReadonlySet<CanonicalRole> = new Set<Can
 export const WORKER_SYNC_ENTITY_TYPES: ReadonlySet<OfflineQueueItem['entityType']> = new Set([
   'ATTENDANCE',
   'EXPENSE',
+  'PUNCH_CORRECTION',
 ]);
 
 /** Entity types created exclusively by authenticated admin/manager sessions */
@@ -228,6 +229,8 @@ export function resolveItemFirestoreTarget(item: OfflineQueueItem): {
       return { collectionName: 'advances', docId: rawId, path: `advances/${rawId}` };
     case 'EXPENSE':
       return { collectionName: 'expenses', docId: rawId, path: `expenses/${rawId}` };
+    case 'PUNCH_CORRECTION':
+      return { collectionName: 'punchCorrectionRequests', docId: rawId, path: `punchCorrectionRequests/${rawId}` };
     case 'TASK':
       return { collectionName: 'tasks', docId: rawId, path: `tasks/${rawId}` };
     default:
@@ -241,6 +244,7 @@ function formatQueueItemLabel(item: OfflineQueueItem): string {
     ATTENDANCE: 'attendance record',
     ADVANCE: 'wage advance',
     EXPENSE: 'expense claim',
+    PUNCH_CORRECTION: 'punch correction request',
     TASK: 'task update',
   };
   const base = entityLabelMap[item.entityType] || 'record';
@@ -677,7 +681,7 @@ export const syncService = {
 
   // 4. Save a new punch or record to the offline queue immediately (Optimistic Local Write)
   async enqueueRecord(
-    entityType: 'ATTENDANCE' | 'ADVANCE' | 'TASK' | 'EXPENSE' | 'MAGIC_LINK',
+    entityType: 'ATTENDANCE' | 'ADVANCE' | 'TASK' | 'EXPENSE' | 'MAGIC_LINK' | 'PUNCH_CORRECTION',
     recordId: string,
     tenantId: string,
     workerId: string,
@@ -1109,6 +1113,16 @@ export const syncService = {
             await this.updateItem(item);
             setTimeout(() => this.removeItem(item.id!), 2000);
             syncedCount++;
+          } else if (item.entityType === 'PUNCH_CORRECTION') {
+            const { punchCorrectionService } = await import('./punchCorrectionService');
+            await punchCorrectionService.syncQueuedCorrectionRequest(item.payload);
+            item.syncStatus = 'SYNCED';
+            item.nextRetryAt = undefined;
+            item.lastError = undefined;
+            item.errorCode = undefined;
+            await this.updateItem(item);
+            setTimeout(() => this.removeItem(item.id!), 2000);
+            syncedCount++;
           }
         } catch (error: any) {
           const errorCode = extractSyncErrorCode(error);
@@ -1311,7 +1325,7 @@ export const syncService = {
         forceRetryNow: true,
         workerId,
         tenantId,
-        entityTypes: workerId ? ['ATTENDANCE', 'EXPENSE'] : undefined,
+        entityTypes: workerId ? ['ATTENDANCE', 'EXPENSE', 'PUNCH_CORRECTION'] : undefined,
       });
       const itemsAfter = await this.getQueueItems();
       const remainingPendingCount = countScopedPending(itemsAfter);

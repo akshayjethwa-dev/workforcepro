@@ -334,9 +334,9 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
     const workerAudit =
       serverValidation?.allResults.find((r) => r.workerId === payroll.workerId) ||
       payroll.wageStructureAudit;
-    if (workerAudit?.isMinimumWageViolation) {
+    if (workerAudit?.isMinimumWageViolation && !workerAudit.isMinimumWageOverridden) {
       toast.error(
-        `Payout paused for ${payroll.workerName}: salary is ₹${workerAudit.minimumWageGap.toLocaleString('en-IN')}/mo below the ${workerAudit.state} minimum wage floor.`
+        `Review required for ${payroll.workerName}: ${workerAudit.softWarning || `salary is ₹${workerAudit.minimumWageGap.toLocaleString('en-IN')}/mo below the ${workerAudit.state} minimum wage floor.`} Update salary or confirm Compliance Override.`
       );
       const workerObj = workers.find((w) => w.id === payroll.workerId) || null;
       if (workerObj) setEditingWageWorker(workerObj);
@@ -578,9 +578,10 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
       );
       setServerValidation(validation);
 
-      if (validation.minimumWageViolationCount > 0 || validation.isPayrollBlocked) {
+      const unoverriddenMinWageCount = (validation.blockingMinimumWageWorkers || []).length;
+      if (unoverriddenMinWageCount > 0) {
         toast.error(
-          `Payroll paused for ${validation.minimumWageViolationCount} employee(s) below the applicable state minimum wage. Increase salary and resubmit.`
+          `${unoverriddenMinWageCount} employee(s) are below the applicable state minimum wage without a logged Compliance Override. Review salary or confirm override.`
         );
         setIsFinalizationModalOpen(true);
         return;
@@ -1373,23 +1374,23 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
 
           {/* STATE MINIMUM WAGE REVIEW BANNER */}
           {serverValidation && serverValidation.minimumWageViolationCount > 0 && (
-            <div className="bg-rose-50 border-2 border-rose-300 rounded-3xl p-5 shadow-xs space-y-3 animate-in fade-in">
+            <div className="bg-amber-50 border-2 border-amber-400 rounded-3xl p-5 shadow-xs space-y-3 animate-in fade-in">
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div className="flex items-start gap-3.5">
-                  <div className="w-11 h-11 rounded-2xl bg-rose-700 text-white flex items-center justify-center shrink-0">
+                  <div className="w-11 h-11 rounded-2xl bg-amber-500 text-amber-950 flex items-center justify-center shrink-0">
                     <Scale size={22} />
                   </div>
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-sm sm:text-base font-black text-rose-950">
-                        Minimum Wage Review Needed
+                      <h3 className="text-sm sm:text-base font-black text-amber-950">
+                        ⚠️ Minimum Wage Soft Warning
                       </h3>
-                      <span className="text-xs font-mono tabular-nums font-bold text-rose-800">
+                      <span className="text-xs font-mono tabular-nums font-bold text-amber-900">
                         {serverValidation.minimumWageViolationCount} Employee(s) Below State Floor
                       </span>
                     </div>
-                    <p className="text-xs text-rose-900 mt-1 leading-relaxed">
-                      Update salary for the highlighted workers below to match the applicable state minimum wage floor.
+                    <p className="text-xs text-amber-900 mt-1 leading-relaxed">
+                      Update salary to meet the state floor, or confirm an audited Compliance Override (may impact PF/ESI calculations later).
                     </p>
                   </div>
                 </div>
@@ -1398,30 +1399,30 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                   <button
                     type="button"
                     onClick={() => setIsMinWageModalOpen(true)}
-                    className="px-3.5 py-2.5 rounded-xl bg-white hover:bg-rose-100 border border-rose-300 text-rose-900 font-bold text-xs cursor-pointer"
+                    className="px-3.5 py-2.5 rounded-xl bg-white hover:bg-amber-100 border border-amber-300 text-amber-950 font-bold text-xs cursor-pointer"
                   >
                     Inspect State Floors
                   </button>
                   <button
                     type="button"
                     onClick={handleRunServerPreFinalizationCheck}
-                    className="px-4 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white font-bold text-xs shadow-xs cursor-pointer"
+                    className="px-4 py-2.5 rounded-xl bg-amber-800 hover:bg-amber-900 text-white font-bold text-xs shadow-xs cursor-pointer"
                   >
                     Review Workers
                   </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-rose-200/80">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2 border-t border-amber-300/80">
                 {(
-                  serverValidation.blockingMinimumWageWorkers ||
+                  serverValidation.minimumWageSoftWarningWorkers ||
                   serverValidation.allResults.filter((r) => r.isMinimumWageViolation)
                 ).map((mw) => {
                   const targetWorker = workers.find((w) => w.id === mw.workerId);
                   return (
                     <div
                       key={mw.workerId || mw.workerName}
-                      className="bg-white border border-rose-200 rounded-2xl p-3.5 flex items-start justify-between gap-3"
+                      className="bg-white border border-amber-300 rounded-2xl p-3.5 flex items-start justify-between gap-3"
                     >
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
@@ -1429,21 +1430,24 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                           <span className="text-[11px] font-mono tabular-nums text-slate-600">
                             {mw.state} · {mw.wageZone}
                           </span>
+                          {mw.isMinimumWageOverridden && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-100 text-amber-900">
+                              Override Logged{mw.minimumWageOverrideReason ? `: ${mw.minimumWageOverrideReason}` : ''}
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-700">
-                          Basic ₹{mw.basicPay.toLocaleString('en-IN')}/mo vs Floor ₹{mw.statutoryMinimumWageMonthly.toLocaleString('en-IN')}/mo ·{' '}
-                          <strong className="text-rose-700">
-                            Gap ₹{mw.minimumWageGap.toLocaleString('en-IN')}/mo
-                          </strong>
+                          {mw.softWarning ||
+                            `Salary ₹${(mw.minimumWageComparableMonthly ?? mw.totalRemuneration).toLocaleString('en-IN')}/mo vs Floor ₹${mw.statutoryMinimumWageMonthly.toLocaleString('en-IN')}/mo`}
                         </div>
                       </div>
                       {targetWorker && (
                         <button
                           type="button"
                           onClick={() => setEditingWageWorker(targetWorker)}
-                          className="px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white font-bold text-xs flex items-center gap-1 shrink-0 cursor-pointer"
+                          className="px-3 py-1.5 rounded-xl bg-amber-800 hover:bg-amber-900 text-white font-bold text-xs flex items-center gap-1 shrink-0 cursor-pointer"
                         >
-                          <Edit3 size={11} /> Fix Salary
+                          <Edit3 size={11} /> {mw.isMinimumWageOverridden ? 'Edit' : 'Review / Override'}
                         </button>
                       )}
                     </div>
@@ -1870,16 +1874,16 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                   </button>
                 );
               }
-              if (workerMinWageAudit?.isMinimumWageViolation) {
+              if (workerMinWageAudit?.isMinimumWageViolation && !workerMinWageAudit.isMinimumWageOverridden) {
                 return (
                   <button
                     type="button"
                     onClick={(e) => handleMarkAsPaid(payroll, e)}
-                    className={`${compact ? 'min-h-[32px] px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'} font-bold text-rose-700 bg-rose-100 hover:bg-rose-200 border border-rose-300 rounded-xl transition-all cursor-pointer inline-flex items-center gap-1`}
-                    title="Payout paused until salary meets state minimum wage"
+                    className={`${compact ? 'min-h-[32px] px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'} font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-400 rounded-xl transition-all cursor-pointer inline-flex items-center gap-1`}
+                    title="Review minimum wage warning or confirm Compliance Override"
                   >
-                    <Lock size={12} />
-                    <span>{compact ? 'Paused' : 'Paused: Min Wage'}</span>
+                    <AlertCircle size={12} />
+                    <span>{compact ? 'Review' : 'Review Min Wage'}</span>
                   </button>
                 );
               }
@@ -1931,8 +1935,16 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                         </div>
                         {cardAudit?.hasAnyViolation && (
                           <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-                            <span className="text-[10px] font-semibold text-rose-700">
-                              {cardAudit.isMinimumWageViolation ? 'Below Min Wage' : 'Below 50% Basic'}
+                            <span
+                              className={`text-[10px] font-semibold ${
+                                cardAudit.isMinimumWageViolation ? 'text-amber-800' : 'text-rose-700'
+                              }`}
+                            >
+                              {cardAudit.isMinimumWageViolation
+                                ? cardAudit.isMinimumWageOverridden
+                                  ? `Below Min Wage (Override: ${cardAudit.minimumWageOverrideReason || 'Logged'})`
+                                  : '⚠️ Below Min Wage'
+                                : 'Below 50% Basic'}
                             </span>
                             {workerObj && (
                               <button
@@ -2073,8 +2085,8 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                   if (workerConflict) {
                     return <span className="text-xs font-bold text-rose-700">Conflict</span>;
                   }
-                  if (workerMinWageAudit?.isMinimumWageViolation) {
-                    return <span className="text-xs font-bold text-rose-700">Blocked</span>;
+                  if (workerMinWageAudit?.isMinimumWageViolation && !workerMinWageAudit.isMinimumWageOverridden) {
+                    return <span className="text-xs font-bold text-amber-800">Min Wage Warning</span>;
                   }
                   return <span className="text-xs font-bold text-amber-700">Unpaid</span>;
                 },
@@ -2387,12 +2399,21 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                         return (
                           <div
                             onClick={(e) => e.stopPropagation()}
-                            className="mt-2.5 p-2.5 rounded-xl bg-rose-50 border border-rose-200 space-y-1.5"
+                            className={`mt-2.5 p-2.5 rounded-xl border space-y-1.5 ${
+                              cardAudit.isMinimumWageViolation
+                                ? 'bg-amber-50 border-amber-300'
+                                : 'bg-rose-50 border-rose-200'
+                            }`}
                           >
                             <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <span className="text-[10px] font-semibold text-rose-800">
+                              <span
+                                className={`text-[10px] font-semibold ${
+                                  cardAudit.isMinimumWageViolation ? 'text-amber-950' : 'text-rose-800'
+                                }`}
+                              >
                                 {cardAudit.isMinimumWageViolation
-                                  ? `Below State Min Wage · Gap ₹${cardAudit.minimumWageGap.toLocaleString('en-IN')}`
+                                  ? cardAudit.softWarning ||
+                                    `⚠️ Below State Min Wage · Gap ₹${cardAudit.minimumWageGap.toLocaleString('en-IN')}`
                                   : `Below 50% Basic Rule · Gap ₹${cardAudit.gapAmount.toLocaleString('en-IN')}`}
                               </span>
                               {workerObj && (
@@ -2401,10 +2422,15 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                                   onClick={() => setEditingWageWorker(workerObj)}
                                   className="text-[11px] font-bold text-blue-700 hover:text-blue-900 flex items-center gap-1 cursor-pointer"
                                 >
-                                  <Edit3 size={11} /> Fix Structure
+                                  <Edit3 size={11} /> {cardAudit.isMinimumWageOverridden ? 'Edit' : 'Fix / Override'}
                                 </button>
                               )}
                             </div>
+                            {cardAudit.isMinimumWageOverridden && cardAudit.minimumWageOverrideReason && (
+                              <p className="text-[11px] text-amber-900 font-medium">
+                                Override logged: {cardAudit.minimumWageOverrideReason}
+                              </p>
+                            )}
                             {cardAudit.warningMessage && (
                               <p className="text-[11px] text-rose-800 font-medium">{cardAudit.warningMessage}</p>
                             )}
@@ -2636,7 +2662,7 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                           key={fw.workerId || fw.workerName}
                           className={`p-3.5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                             fw.isMinimumWageViolation
-                              ? 'border-rose-300 bg-rose-50/40'
+                              ? 'border-amber-400 bg-amber-50/70'
                               : 'border-slate-200 bg-slate-50'
                           }`}
                         >
@@ -2649,8 +2675,10 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                                 </span>
                               )}
                               {fw.isMinimumWageViolation && (
-                                <span className="px-2 py-0.5 rounded bg-rose-800 text-white text-[10px] font-bold">
-                                  Below State Minimum Wage
+                                <span className="px-2 py-0.5 rounded bg-amber-500 text-amber-950 text-[10px] font-bold">
+                                  {fw.isMinimumWageOverridden
+                                    ? `Override Logged (${fw.minimumWageOverrideReason || 'Confirmed'})`
+                                    : '⚠️ Below State Minimum Wage'}
                                 </span>
                               )}
                             </div>
@@ -2658,9 +2686,13 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                               {fw.state} ({fw.wageZone})
                             </div>
                             {fw.isMinimumWageViolation && (
-                              <div className="text-xs font-mono tabular-nums text-rose-900 mt-1">
-                                Basic: ₹{fw.basicPay.toLocaleString('en-IN')}/mo vs Floor ₹{fw.statutoryMinimumWageMonthly.toLocaleString('en-IN')}/mo ·{' '}
-                                <strong>Gap ₹{fw.minimumWageGap.toLocaleString('en-IN')}/mo</strong>
+                              <div className="text-xs font-mono tabular-nums text-amber-950 mt-1">
+                                {fw.softWarning || (
+                                  <>
+                                    Salary: ₹{(fw.minimumWageComparableMonthly ?? fw.totalRemuneration).toLocaleString('en-IN')}/mo vs Floor ₹{fw.statutoryMinimumWageMonthly.toLocaleString('en-IN')}/mo ·{' '}
+                                    <strong>Gap ₹{fw.minimumWageGap.toLocaleString('en-IN')}/mo</strong>
+                                  </>
+                                )}
                               </div>
                             )}
                             <div className="text-xs font-mono tabular-nums text-slate-600 mt-1">
@@ -2719,31 +2751,36 @@ export const PayrollScreen: React.FC<PayrollScreenProps> = ({ onNavigate }) => {
                 Close
               </button>
 
-              <button
-                type="button"
-                onClick={handleFinalizePayrollRun}
-                disabled={
-                  finalizingPayroll ||
-                  unresolvedConflicts.length > 0 ||
-                  serverValidation.minimumWageViolationCount > 0
-                }
-                className={`px-5 py-2.5 rounded-xl text-white text-xs font-bold flex items-center gap-2 shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
-                  serverValidation.minimumWageViolationCount > 0
-                    ? 'bg-rose-700'
-                    : serverValidation.hasFlaggedWorkers
-                    ? 'bg-amber-600 hover:bg-amber-700'
-                    : 'bg-emerald-600 hover:bg-emerald-700'
-                }`}
-              >
-                {finalizingPayroll ? <Loader2 size={15} className="animate-spin" /> : <Lock size={14} />}
-                <span>
-                  {serverValidation.minimumWageViolationCount > 0
-                    ? 'Fix Minimum Wage to Finalize'
-                    : serverValidation.hasFlaggedWorkers
-                    ? 'Finalize Payroll with Adjustments'
-                    : 'Finalize & Lock Payroll'}
-                </span>
-              </button>
+              {(() => {
+                const unoverriddenCount = serverValidation.blockingMinimumWageWorkers?.length ?? 0;
+                return (
+                  <button
+                    type="button"
+                    onClick={handleFinalizePayrollRun}
+                    disabled={
+                      finalizingPayroll ||
+                      unresolvedConflicts.length > 0 ||
+                      unoverriddenCount > 0
+                    }
+                    className={`px-5 py-2.5 rounded-xl text-white text-xs font-bold flex items-center gap-2 shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                      unoverriddenCount > 0
+                        ? 'bg-amber-700'
+                        : serverValidation.hasFlaggedWorkers
+                        ? 'bg-amber-600 hover:bg-amber-700'
+                        : 'bg-emerald-600 hover:bg-emerald-700'
+                    }`}
+                  >
+                    {finalizingPayroll ? <Loader2 size={15} className="animate-spin" /> : <Lock size={14} />}
+                    <span>
+                      {unoverriddenCount > 0
+                        ? 'Review / Override Min Wage to Finalize'
+                        : serverValidation.hasFlaggedWorkers
+                        ? 'Finalize Payroll with Compliance Overrides'
+                        : 'Finalize & Lock Payroll'}
+                    </span>
+                  </button>
+                );
+              })()}
             </div>
           </div>
         </div>

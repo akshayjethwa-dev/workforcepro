@@ -6,6 +6,7 @@ export type AnomalyKind =
   | 'ROOTED_DEVICE'
   | 'EMULATOR'
   | 'CUSTOM_ROM'
+  | 'ATTESTATION_OUTAGE'
   | 'OVERTIME'
   | 'LATE'
   | 'CONFLICT'
@@ -99,6 +100,9 @@ export function getSimplifiedInboxPresentation(item: InboxItem): SimplifiedInbox
       details.isEmulator ||
       details.isCustomRom ||
       details.deviceIntegrityFailed ||
+      details.attestationOutage ||
+      details.attestationFlag === 'ATTESTATION_OUTAGE' ||
+      details.isAttestationOutageBypass ||
       details.deviceFingerprint ||
       details.deviceModel ||
       details.overtimeHours ||
@@ -130,6 +134,27 @@ export function getSimplifiedInboxPresentation(item: InboxItem): SimplifiedInbox
       subtext: `${details.shiftName ? details.shiftName.split('(')[0].trim() : 'Extra shift hours'} • Approve to include ₹${Math.round(payableAmount).toLocaleString('en-IN')} in payroll.`,
       categoryLabel: 'Overtime Approval',
       overtimeBadge: badge,
+      hasTechnicalDetails: true,
+    };
+  }
+
+  // 1.5 Device verification outage (Story E402-S3 silent fail-open review card)
+  const isAttestationOutage =
+    Boolean(details.attestationOutage) ||
+    details.attestationFlag === 'ATTESTATION_OUTAGE' ||
+    Boolean(details.isAttestationOutageBypass) ||
+    combinedRawText.includes('device verification outage') ||
+    combinedRawText.includes('attestation_outage');
+
+  if (isAttestationOutage) {
+    const workerLabel = item.workerName || firstName;
+    const outageVerb =
+      details.punchType === 'OUT' || details.punch?.type === 'OUT' ? 'punched out' : 'punched in';
+    return {
+      anomalyKind: 'ATTESTATION_OUTAGE',
+      headline: `${workerLabel} ${outageVerb} during a device verification outage. Please review.`,
+      subtext: `Third-party device verification was temporarily unavailable${punchTimeText ? ` at ${punchTimeText}` : ''}. Saved with ATTESTATION_OUTAGE flag.`,
+      categoryLabel: 'Verification Outage',
       hasTechnicalDetails: true,
     };
   }
@@ -261,6 +286,27 @@ export function getSimplifiedInboxPresentation(item: InboxItem): SimplifiedInbox
         ? `HIGH_RISK_DUPLICATE: Identical receipt image already submitted by ${claim?.duplicateOfWorkerName || 'another worker'} (${claim?.duplicateOfExpenseDate || 'earlier'}).`
         : item.description || `${catLabel} receipt dated ${claim?.expenseDate || 'Today'}. Inspect receipt clarity before approving.`,
       categoryLabel: isDuplicate ? 'Duplicate Receipt Risk' : 'Expense Claim',
+      hasTechnicalDetails: false,
+    };
+  }
+
+  // 9.6 Worker Manual Punch Correction Request (routed from Worker Magic Link -> Manager E3 Inbox)
+  if (item.actionType === 'PUNCH_CORRECTION' || details.punchCorrection) {
+    const req = details.punchCorrection;
+    const fmt = (iso?: string) => {
+      if (!iso) return 'Missing';
+      const d = new Date(iso);
+      return Number.isNaN(d.getTime())
+        ? iso
+        : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    };
+    return {
+      anomalyKind: 'OTHER',
+      headline: `${firstName} requested a punch correction for ${req?.date || 'recent shift'}.`,
+      subtext: req
+        ? `Recorded: ${fmt(req.originalInTime)} – ${fmt(req.originalOutTime)} → Requested: ${fmt(req.requestedInTime)} – ${fmt(req.requestedOutTime)} • Reason: ${req.reason}`
+        : item.description,
+      categoryLabel: 'Punch Correction',
       hasTechnicalDetails: false,
     };
   }

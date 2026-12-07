@@ -67,7 +67,7 @@ export const DEFAULT_DEVICE_INTEGRITY_CONFIG: DeviceIntegrityConfig = {
   enforceDeviceIntegrity: true, // Rooted / modified OS blocked
   allowCustomRomSupervisorOverride: true, // Supervisor can approve LineageOS / Custom ROM
   allowOlderDeviceFingerprintDegradation: true, // Legacy Android < API 23 gracefully degrades
-  outageFailClosedForPunch: true, // Fail closed on punch during Play Integrity outage
+  outageFailClosedForPunch: false, // Story E402-S3: Silent fail-open on third-party Play Integrity / App Attest outage
   outageFailOpenForPayslip: true, // Fail open on payslip view during outage
   simulateOutage: false
 };
@@ -431,6 +431,7 @@ export const deviceAttestationService = {
       overrideCode: string;
     };
     actionType?: 'PUNCH' | 'PAYSLIP_VIEW' | 'PROFILE_VIEW';
+    punchType?: 'IN' | 'OUT';
     isNetworkOutage?: boolean;
     retryCount?: number;
     orgSettings?: OrgSettings | null;
@@ -447,6 +448,7 @@ export const deviceAttestationService = {
     canRequestSupervisorOverride?: boolean;
     isSupervisorOverridden?: boolean;
     isAttestationOutageBypass?: boolean;
+    attestationFlag?: 'ATTESTATION_OUTAGE' | 'ATTESTATION_VERIFIED' | 'ATTESTATION_FAILED';
     isOlderDeviceFallback?: boolean;
   }> => {
     const config = deviceAttestationService.getSettings(params.tenantId, params.orgSettings);
@@ -470,15 +472,18 @@ export const deviceAttestationService = {
       return { allowed: true, verdict: defaultVerdict };
     }
 
-    // 1. OUTAGE POLICY (Key AC 4)
-    // If attestation service is down or network failed after 3 retries:
+    // 1. OUTAGE FAIL-SAFE POLICY (Story E402-S3: Silent Fallback)
+    // If Play Integrity / App Attest API returns an error (timeout / HTTP 503 / network outage —
+    // NOT a device security failure), ALWAYS fail-open so workers are never blocked.
     if (params.isNetworkOutage || deviceAttestationService.isOutageSimulated()) {
-      if (actionType === 'PUNCH' && config.outageFailClosedForPunch) {
-        // High-risk action -> FAIL CLOSED
+      const workerDisplayName = params.workerName || 'Worker';
+      const punchVerb = params.punchType === 'OUT' ? 'out' : 'in';
+
+      if (actionType === 'PUNCH') {
         await tenantSecurityService.triggerSecurityAlert({
           type: 'ATTESTATION_OUTAGE_EVENT',
-          severity: 'HIGH',
-          message: `Play Integrity Attestation Service Down. Punch attempt by ${params.workerName || params.workerId} blocked by fail-closed policy.`,
+          severity: 'MEDIUM',
+          message: `${workerDisplayName} punched ${punchVerb} during a Play Integrity / App Attest outage. Saved via silent fail-open (ATTESTATION_OUTAGE).`,
           actorId: params.workerId,
           actorEmail: `${params.workerId}@workforce.internal`,
           actorRole: 'WORKER',
@@ -487,67 +492,51 @@ export const deviceAttestationService = {
 
         try {
           await inboxService.createCustomItem(params.tenantId, {
-            id: `inbox-attest-outage-${Date.now()}`,
+            id: `inbox-attest-outage-${params.workerId}-${Date.now()}`,
             tenantId: params.tenantId,
             actionType: 'ATTENDANCE_EXCEPTION',
             urgency: 'HIGH',
             status: 'PENDING',
             workerId: params.workerId,
-            workerName: params.workerName || 'Worker',
-            title: 'Play Integrity Service Outage — Punch Blocked',
-            description: `Google Play Integrity attestation timed out or returned HTTP 503. Punch blocked by organization fail-closed policy.`,
+            workerName: workerDisplayName,
+            title: `${workerDisplayName} punched ${punchVerb} during a device verification outage. Please review.`,
+            description: `Google Play Integrity / Apple App Attest returned a timeout or outage error. The punch was accepted silently and flagged with ATTESTATION_OUTAGE for supervisor review.`,
             timestamp: evaluatedAt,
             details: {
-              reason: 'Attestation service outage fail-closed enforcement',
+              attestationOutage: true,
+              attestationFlag: 'ATTESTATION_OUTAGE',
+              isAttestationOutageBypass: true,
+              punchType: params.punchType || 'IN',
+              reason: 'Third-party Play Integrity / App Attest API unreachable (ATTESTATION_OUTAGE)',
               deviceModel: params.deviceModel,
-              deviceFingerprint: params.deviceFingerprint
+              deviceFingerprint: params.deviceFingerprint,
+              attestationSummary: 'ATTESTATION_OUTAGE: Third-party Play Integrity / App Attest API unreachable; punch accepted via silent fail-open.'
             } as any
           });
         } catch {}
-
-        const outageVerdict: DeviceIntegrityVerdict = {
-          platform: 'PLAY_INTEGRITY',
-          token: params.token || 'outage_blocked',
-          evaluatedAt,
-          meetsStrongIntegrity: false,
-          meetsDeviceIntegrity: false,
-          meetsBasicIntegrity: false,
-          isEmulator: false,
-          isRootedOrJailbroken: false,
-          integrityLevel: 'FAILED',
-          passed: false,
-          errorCode: 'ATTESTATION_OUTAGE_BLOCKED',
-          rejectionReason: 'Google Play Integrity service is currently unavailable. High-risk punch blocked by security policy.'
-        };
-
-        return {
-          allowed: false,
-          errorCode: 'ATTESTATION_OUTAGE_BLOCKED',
-          errorMessage: 'Play Integrity attestation service is currently unreachable. Punch blocked by fail-closed policy. Please retry in a few moments.',
-          verdict: outageVerdict
-        };
-      } else {
-        // Low-risk action (payslip, profile) -> FAIL OPEN with flag
-        const bypassVerdict: DeviceIntegrityVerdict = {
-          platform: 'PLAY_INTEGRITY',
-          token: params.token || 'outage_bypass',
-          evaluatedAt,
-          meetsStrongIntegrity: false,
-          meetsDeviceIntegrity: false,
-          meetsBasicIntegrity: false,
-          isEmulator: false,
-          isRootedOrJailbroken: false,
-          integrityLevel: 'LOW_INTEGRITY',
-          passed: true,
-          isAttestationOutageBypass: true
-        };
-
-        return {
-          allowed: true,
-          verdict: bypassVerdict,
-          isAttestationOutageBypass: true
-        };
       }
+
+      const bypassVerdict: DeviceIntegrityVerdict = {
+        platform: params.integrityVerdict?.platform || 'PLAY_INTEGRITY',
+        token: params.token || 'attestation_outage_fail_open',
+        evaluatedAt,
+        meetsStrongIntegrity: false,
+        meetsDeviceIntegrity: false,
+        meetsBasicIntegrity: false,
+        isEmulator: false,
+        isRootedOrJailbroken: false,
+        integrityLevel: 'LOW_INTEGRITY',
+        passed: true,
+        isAttestationOutageBypass: true,
+        attestationFlag: 'ATTESTATION_OUTAGE'
+      };
+
+      return {
+        allowed: true,
+        verdict: bypassVerdict,
+        isAttestationOutageBypass: true,
+        attestationFlag: 'ATTESTATION_OUTAGE'
+      };
     }
 
     // 2. Decode and parse token

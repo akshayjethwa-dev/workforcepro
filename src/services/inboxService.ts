@@ -870,6 +870,70 @@ export class InboxService {
       } catch (e) {
         console.warn('Conflict resolution error:', e);
       }
+    } else if (targetItem.actionType === 'PUNCH_CORRECTION' && targetItem.details?.punchCorrection) {
+      const pcr = targetItem.details.punchCorrection;
+      const { punchCorrectionService, extractTimeHHMM } = await import('./punchCorrectionService');
+
+      if (action === 'APPROVE') {
+        const [workers, orgSettings, history] = await Promise.all([
+          dbService.getWorkers(tenantId),
+          dbService.getOrgSettings(tenantId),
+          dbService.getAttendanceHistory(tenantId),
+        ]);
+        const targetWorker = workers.find((w) => w.id === pcr.workerId);
+        if (!targetWorker) {
+          throw new Error(`Worker record (${pcr.workerName}) not found for punch correction.`);
+        }
+        const existingRecord =
+          history.find(
+            (r) =>
+              r.workerId === pcr.workerId &&
+              (r.date || '').slice(0, 10) === (pcr.date || '').slice(0, 10)
+          ) || null;
+
+        const newInHHMM =
+          extractTimeHHMM(pcr.requestedInTime) ||
+          extractTimeHHMM(pcr.originalInTime) ||
+          '09:00';
+        const newOutHHMM = extractTimeHHMM(pcr.requestedOutTime) || '';
+        const monthlyLateCount = await dbService
+          .getMonthlyLateCount(tenantId, targetWorker.id)
+          .catch(() => 0);
+
+        const correctionResult = await punchCorrectionService.applyManualPunchCorrection({
+          tenantId,
+          worker: targetWorker,
+          date: (pcr.date || '').slice(0, 10),
+          existingRecord,
+          newInTimeHHMM: newInHHMM,
+          newOutTimeHHMM: newOutHHMM,
+          reason: pcr.reason || 'Worker forgot to punch out',
+          notes: notes || pcr.notes,
+          actorId: options?.actorProfile?.uid || options?.actorProfile?.email || resolvedBy,
+          actorName: resolvedBy,
+          actorRole: options?.actorProfile?.activeRole || options?.actorProfile?.role || 'MANAGER',
+          orgSettings,
+          monthlyLateCount,
+          source: 'WORKER_REQUEST_APPROVED',
+          requestId: pcr.id,
+        });
+
+        punchCorrectionService.updateWorkerCorrectionRequestStatus(
+          tenantId,
+          pcr.id,
+          'APPROVED',
+          resolvedBy,
+          `Approved (${correctionResult.record.hours.net.toFixed(1)}h net)`
+        );
+      } else {
+        punchCorrectionService.updateWorkerCorrectionRequestStatus(
+          tenantId,
+          pcr.id,
+          'REJECTED',
+          resolvedBy,
+          notes || 'Rejected by manager'
+        );
+      }
     }
 
     return targetItem;

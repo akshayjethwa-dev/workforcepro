@@ -200,6 +200,8 @@ export const SCREEN_TO_PATH: Record<ScreenName, string> = {
   WORKERS: '/workers',
   ADD_WORKER: '/workers/add',
   ATTENDANCE: '/attendance',
+  FIELD_OPS: '/field-ops',
+  DEV_TOOLS: '/dev-tools',
   ROSTER: '/roster',
   ATTENDANCE_KIOSK: '/kiosk',
   PAYROLL: '/payroll',
@@ -244,6 +246,8 @@ const PATH_TO_SCREEN_ENTRIES: Array<[string, ScreenName]> = [
   ['/workers/add', 'ADD_WORKER'],
   ['/workers', 'WORKERS'],
   ['/attendance', 'ATTENDANCE'],
+  ['/field-ops', 'FIELD_OPS'],
+  ['/dev-tools', 'DEV_TOOLS'],
   ['/roster', 'ROSTER'],
   ['/kiosk', 'ATTENDANCE_KIOSK'],
   ['/payroll', 'PAYROLL'],
@@ -307,6 +311,8 @@ export const SCREEN_ALLOWED_ROLES: Record<ScreenName, CanonicalRole[]> = {
   // Shared Tenant Admin + Manager routes
   DASHBOARD: ['TENANT_ADMIN', 'MANAGER'],
   ATTENDANCE: ['TENANT_ADMIN', 'MANAGER'],
+  FIELD_OPS: ['TENANT_ADMIN', 'MANAGER'],
+  DEV_TOOLS: ['SUPER_ADMIN', 'TENANT_ADMIN', 'MANAGER', 'FINANCE', 'RESELLER', 'WORKER'],
   REPORTS: ['TENANT_ADMIN', 'FINANCE', 'MANAGER'],
 
   // Finance Verification & Payroll Lock routes (TENANT_ADMIN + FINANCE)
@@ -321,7 +327,7 @@ export const SCREEN_ALLOWED_ROLES: Record<ScreenName, CanonicalRole[]> = {
   ADVANCED_HR_SETTINGS: ['TENANT_ADMIN'],
   TEAM: ['TENANT_ADMIN'],
   BILLING: ['TENANT_ADMIN', 'SUPER_ADMIN'],
-  INBOX: ['TENANT_ADMIN'],
+  INBOX: ['TENANT_ADMIN', 'MANAGER'],
   ROSTER: ['TENANT_ADMIN'],
   ATTENDANCE_KIOSK: ['TENANT_ADMIN'],
   DAILY_LOGS: ['TENANT_ADMIN'],
@@ -332,7 +338,7 @@ export const SCREEN_ALLOWED_ROLES: Record<ScreenName, CanonicalRole[]> = {
 
   // Worker self-service routes
   WORKER_PORTAL: ['WORKER'],
-  WORKER_HISTORY: ['TENANT_ADMIN', 'WORKER'],
+  WORKER_HISTORY: ['TENANT_ADMIN', 'MANAGER', 'WORKER'],
 };
 
 export function canAccessScreen(role: CanonicalRole, screen: ScreenName): boolean {
